@@ -131,8 +131,7 @@ mod tests {
             .dataset
             .as_ref()
             .unwrap()
-            .frame_times
-            .read_1d()
+            .read_frame_times()
             .unwrap();
         data.results[0].run_end(&frame_start_times)
     }

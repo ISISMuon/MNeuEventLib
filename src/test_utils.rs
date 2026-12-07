@@ -103,10 +103,14 @@ impl MockData {
             file: self.nxs_file.clone(),
             specs,
             times: self.event_data.dataset("event_time_offset")?,
-            ampl: self.event_data.dataset("pulse_height")?,
+            ampl: self.event_data.dataset("pulse_height").ok(),
             frames: self.event_data.dataset("event_index")?,
             frame_times: self.event_data.dataset("event_time_zero")?,
-            periods: self.event_data.dataset("period_number")?,
+            periods: self
+                .event_data
+                .dataset("period_number")
+                .and_then(|ds| ds.read_1d())
+                .unwrap_or_else(|_| Array1::zeros(1)),
             sample_logs: self.sample_logs.clone(),
             sample_log_names: self.sample_logs.member_names()?,
             n_events,
@@ -149,10 +153,10 @@ fn test_create_empty() {
     let nexus = create_result.unwrap();
     assert_eq!(nexus.specs.size(), 1);
     assert_eq!(nexus.times.size(), 1);
-    assert_eq!(nexus.ampl.size(), 1);
+    assert_eq!(nexus.ampl.as_ref().unwrap().size(), 1);
     assert_eq!(nexus.frames.size(), 1);
     assert_eq!(nexus.frame_times.size(), 1);
-    assert_eq!(nexus.periods.size(), 1);
+    assert_eq!(nexus.periods.len(), 1);
 }
 
 /// Test that creating an empty NexusData with an array predefined works.
@@ -170,8 +174,8 @@ fn test_create_with_arrays() {
     let nexus = create_result.unwrap();
     assert_eq!(nexus.specs.size(), 1);
     assert_eq!(nexus.times.read_1d::<f64>().unwrap(), vals);
-    assert_eq!(nexus.ampl.size(), 1);
+    assert_eq!(nexus.ampl.as_ref().unwrap().size(), 1);
     assert_eq!(nexus.frames.size(), 1);
     assert_eq!(nexus.frame_times.size(), 1);
-    assert_eq!(nexus.periods.size(), 1);
+    assert_eq!(nexus.periods.len(), 1);
 }

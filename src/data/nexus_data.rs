@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Error, Result};
+use hdf5::types::TypeDescriptor;
 use hdf5::{Dataset, File, Group};
 use ndarray::{s, Array1};
 use numpy::{PyArray1, ToPyArray};
@@ -20,10 +21,10 @@ pub struct NexusData {
     pub filename: String,
     pub specs: Dataset,
     pub times: Dataset,
-    pub ampl: Dataset,
+    pub ampl: Option<Dataset>,
     pub frames: Dataset,
     pub frame_times: Dataset,
-    pub periods: Dataset,
+    pub periods: Array1<u32>,
     pub sample_logs: Group,
     #[pyo3(get)]
     pub sample_log_names: Vec<String>,
@@ -35,14 +36,37 @@ pub struct NexusData {
 
 #[pymethods]
 impl NexusData {
-    /// used for testing
-    fn get_frame_times<'py>(slf: &Bound<'py, NexusData>) -> Bound<'py, PyArray1<u64>> {
+    /// Retrieve the frame start times. Used for testing.
+    ///
+    /// Parameters
+    /// ----------
+    /// slf: &Bound<NexusData>
+    ///     Reference to the Python NexusData instance.
+    ///
+    /// Returns
+    /// -------
+    /// PyArray1<u64>
+    ///     The start time of each frame in nanoseconds.
+    fn get_frame_times<'py>(slf: &Bound<'py, NexusData>) -> Result<Bound<'py, PyArray1<u64>>> {
         let py = slf.py();
-        slf.borrow().frame_times.read_1d().unwrap().to_pyarray(py)
+        let frame_times = slf.borrow().read_frame_times()?;
+        Ok(frame_times.to_pyarray(py))
     }
 
     // Python wrapper for get_sample_log, to avoid having to make SampleLog a pyclass
     /// Retrieve the data for a sample log.
+    ///
+    /// Parameters
+    /// ----------
+    /// log_name: str
+    ///     The name of the sample log to retrieve.
+    /// py: Python
+    ///     The Python interpreter token.
+    ///
+    /// Returns
+    /// -------
+    /// dict
+    ///     A dictionary containing the log's name, times, values, and unit.
     #[pyo3(name = "get_sample_log")]
     fn get_sample_log_py<'py>(
         &self,
@@ -128,11 +152,58 @@ impl NexusData {
 }
 
 impl NexusData {
-    /// Retreve the data for a sample log.
+    /// Read the frame start times as integer nanoseconds (u64).
+    /// If the dataset is floating point (seconds), convert to nanoseconds.
+    ///
+    /// Returns
+    /// -------
+    /// Result<Array1<u64>>
+    ///     The start time of each frame in nanoseconds.
+    pub fn read_frame_times(&self) -> Result<Array1<u64>> {
+        let desc = self.frame_times.dtype()?.to_descriptor()?;
+        match desc {
+            TypeDescriptor::Float(_) => {
+                let times_f64: Array1<f64> = self.frame_times.read_1d()?;
+                Ok(times_f64.mapv(|t| (t * 1e9).round() as u64))
+            }
+            _ => {
+                let times_u64: Array1<u64> = self.frame_times.read_1d()?;
+                Ok(times_u64)
+            }
+        }
+    }
+
+    /// Construct a new NexusData object by loading a NeXus file.
+    ///
+    /// Parameters
+    /// ----------
+    /// filename: String
+    ///     The path to the file.
+    /// n_spec: usize
+    ///     The number of detectors used.
+    /// chunk_size: usize
+    ///     The size of the chunks to read the data in.
+    ///
+    /// Returns
+    /// -------
+    /// Result<NexusData>
+    ///     A data object containing the relevant datasets.
     pub fn new(filename: String, n_spec: usize, chunk_size: usize) -> Result<Self> {
         let path = Path::new(&filename);
         load_data(path, n_spec, chunk_size)
     }
+
+    /// Retrieve the data for a sample log.
+    ///
+    /// Parameters
+    /// ----------
+    /// log_name: &String
+    ///     The name of the sample log to retrieve.
+    ///
+    /// Returns
+    /// -------
+    /// Result<SampleLog>
+    ///     The retrieved sample log.
     pub fn get_sample_log(&self, log_name: &String) -> Result<SampleLog> {
         let log = match self.sample_logs.group(log_name) {
             Ok(group) => group,
@@ -146,6 +217,16 @@ impl NexusData {
     }
 
     /// Get the value logs associated with a list of sample log names.
+    ///
+    /// Parameters
+    /// ----------
+    /// log_names: HashSet<String>
+    ///     The set of sample log names to retrieve.
+    ///
+    /// Returns
+    /// -------
+    /// Result<HashMap<String, SampleLog>>
+    ///     A map of sample log names to their corresponding SampleLog objects.
     pub fn get_sample_logs(
         &self,
         log_names: HashSet<String>,
@@ -159,6 +240,20 @@ impl NexusData {
     /// Get the histogram of amplitudes and the max height.
     ///
     /// If `detector` is given, only events recorded by that detector are counted.
+    ///
+    /// Parameters
+    /// ----------
+    /// max_height: Option<f64>
+    ///     The maximum height to use. If None, the maximum amplitude in the data is used.
+    /// n_bins: usize
+    ///     The number of equal-width bins to use.
+    /// detector: Option<usize>
+    ///     The detector to create an amplitude histogram for. If None, all detectors are used.
+    ///
+    /// Returns
+    /// -------
+    /// Result<(Array1<usize>, f64)>
+    ///     A tuple containing the histogram counts and the max height used.
     #[inline(always)]
     fn get_ampl_histogram(
         &self,
@@ -175,16 +270,24 @@ impl NexusData {
                 )));
             }
         }
+        let ampl_ds = match &self.ampl {
+            Some(ds) => ds,
+            None => {
+                return Err(Error::msg(
+                    "Dataset does not contain amplitude data (pulse_height).",
+                ))
+            }
+        };
         let max = match max_height {
             Some(height) if height.is_finite() => height,
             Some(_) => return Err(Error::msg("max_height must be finite.")),
-            None => self.get_dataset_max(&self.ampl)?,
+            None => self.get_dataset_max(ampl_ds)?,
         };
         if n_bins == 0 {
             return Err(Error::msg("n_bins must be greater than 0."));
         }
         let width = max / n_bins as f64;
-        let n_ampl = self.ampl.size();
+        let n_ampl = ampl_ds.size();
 
         // parallel iterate over chunks
         let results = Array1::from_iter(
@@ -196,8 +299,7 @@ impl NexusData {
                 .map(|start| -> (Array1<f64>, Option<Array1<u32>>) {
                     let end = min(start + self.chunk_size, n_ampl);
                     let array_slice = s![start..end];
-                    let chunk = self
-                        .ampl
+                    let chunk = ampl_ds
                         .read_slice_1d(array_slice)
                         .expect("Failed to read amplitude data.");
                     let specs = detector.map(|_| {
@@ -244,6 +346,16 @@ impl NexusData {
     }
 
     /// Get the maximum value of a dataset.
+    ///
+    /// Parameters
+    /// ----------
+    /// dataset: &Dataset
+    ///     The dataset to find the maximum value in.
+    ///
+    /// Returns
+    /// -------
+    /// Result<f64>
+    ///     The maximum value found in the dataset.
     #[inline(always)]
     fn get_dataset_max(&self, dataset: &Dataset) -> Result<f64> {
         let n_data = dataset.size();
@@ -289,11 +401,14 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
 
     let specs = events.dataset("event_id")?;
     let times = events.dataset("event_time_offset")?;
-    let ampl = events.dataset("pulse_height")?;
+    let ampl = events.dataset("pulse_height").ok();
 
     let frames = events.dataset("event_index")?;
     let frame_times = events.dataset("event_time_zero")?;
-    let periods = events.dataset("period_number")?;
+    let periods = match events.dataset("period_number") {
+        Ok(ds) => ds.read_1d()?,
+        Err(_) => Array1::<u32>::zeros(frames.size()),
+    };
 
     let sample_logs = data.group("selog")?;
     let sample_log_names = sample_logs.member_names()?;
@@ -522,5 +637,67 @@ mod tests {
             repr,
             "Dataset: ./tests/test_data/HIFI00195790.nxs".to_string()
         );
+    }
+
+    /// Test loading file without period_number defaults to dataset of zeros with length matching frames.
+    #[test]
+    fn test_load_data_without_period_number() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+        let _logs = raw.create_group("selog").unwrap();
+
+        events.new_dataset_builder().with_data(&Array1::<u32>::zeros(10)).create("event_id").unwrap();
+        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(10)).create("event_time_offset").unwrap();
+        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(10)).create("pulse_height").unwrap();
+        events.new_dataset_builder().with_data(&Array1::<u64>::zeros(5)).create("event_index").unwrap();
+        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(5)).create("event_time_zero").unwrap();
+
+        let loaded = load_data(temp.path(), 64, 1024).unwrap();
+        assert_eq!(loaded.periods.len(), 5);
+        assert_eq!(loaded.periods, Array1::<u32>::zeros(5));
+    }
+
+    /// Test loading file without pulse_height defaults to None.
+    #[test]
+    fn test_load_data_without_pulse_height() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+        let _logs = raw.create_group("selog").unwrap();
+
+        events.new_dataset_builder().with_data(&Array1::<u32>::zeros(7)).create("event_id").unwrap();
+        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(7)).create("event_time_offset").unwrap();
+        events.new_dataset_builder().with_data(&Array1::<u64>::zeros(3)).create("event_index").unwrap();
+        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(3)).create("event_time_zero").unwrap();
+
+        let loaded = load_data(temp.path(), 64, 1024).unwrap();
+        assert!(loaded.ampl.is_none());
+        assert_eq!(loaded.n_events, 7);
+    }
+
+    /// Test read_frame_times converts float seconds to integer nanoseconds.
+    #[test]
+    fn test_read_frame_times_float_conversion() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+        let _logs = raw.create_group("selog").unwrap();
+
+        let times_sec = Array1::from_vec(vec![0.5f64, 1.25, 2.0]);
+        events.new_dataset_builder().with_data(&Array1::<u32>::zeros(3)).create("event_id").unwrap();
+        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(3)).create("event_time_offset").unwrap();
+        events.new_dataset_builder().with_data(&Array1::<u64>::zeros(3)).create("event_index").unwrap();
+        events.new_dataset_builder().with_data(&times_sec).create("event_time_zero").unwrap();
+
+        let loaded = load_data(temp.path(), 64, 1024).unwrap();
+        let frame_times = loaded.read_frame_times().unwrap();
+        assert_eq!(frame_times, Array1::from_vec(vec![500_000_000u64, 1_250_000_000, 2_000_000_000]));
     }
 }
