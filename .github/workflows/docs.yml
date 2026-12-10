@@ -1,0 +1,51 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  readthedocs:
+    name: Trigger Read the Docs build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # Read the Docs' own GitHub integration is not firing on pushes to main,
+      # so ask it over the API instead. 'latest' is the version that tracks the
+      # default branch; tags are handled by RTD's 'stable' version.
+      - name: Build 'latest' on Read the Docs
+        env:
+          RTD_TOKEN: ${{ secrets.READTHEDOCS_TOKEN }}
+        run: |
+          set -euo pipefail
+          api=https://app.readthedocs.org/api/v3/projects/mneueventlib
+          auth="Authorization: Token $RTD_TOKEN"
+
+          id=$(curl --fail-with-body -sS -X POST -H "$auth" "$api/versions/latest/builds/" | jq -r '.build.id')
+          url="https://app.readthedocs.org/projects/mneueventlib/builds/$id/"
+          echo "Triggered build $id: $url"
+
+          # A full build (Rust toolchain, cargo doc, notebook execution) runs
+          # around five minutes. RTD allows 120 authenticated requests a minute
+          # against the build endpoints, so 15s polling is nowhere near the limit.
+          code=unknown
+          for _ in $(seq 120); do
+            sleep 15
+            build=$(curl --fail-with-body -sS -H "$auth" "$api/builds/$id/")
+            code=$(jq -r '.state.code' <<<"$build")
+            echo "  $code"
+            case "$code" in finished|cancelled) break ;; esac
+          done
+
+          if [ "$code" != finished ]; then
+            echo "::error::Read the Docs build $id did not finish (state: $code). $url"
+            exit 1
+          fi
+          if [ "$(jq -r '.success' <<<"$build")" != true ]; then
+            echo "::error::Read the Docs build $id failed. $url"
+            exit 1
+          fi
+          echo "Build $id succeeded."
