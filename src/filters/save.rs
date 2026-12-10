@@ -74,3 +74,103 @@ where
 
 impl SaveFilters for FilterSave {}
 impl SaveFilters for MultiSave {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::NamedTempFile;
+
+    /// A filter set with something in each of the fields a round trip could
+    /// drop, so that comparing the whole object is a real check.
+    fn filters(start: f64, end: f64) -> Filters {
+        let mut filters = Filters::new();
+        filters
+            .add_time_filter("window".to_string(), start, end)
+            .unwrap();
+        filters.set_ampl(0, 1.5);
+        filters
+    }
+
+    /// A temporary file to save into, and its path.
+    ///
+    /// The handle has to be kept alive by the caller: dropping it deletes
+    /// the file out from under the load.
+    fn temp_file() -> (NamedTempFile, String) {
+        let file = NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap().to_string();
+        (file, path)
+    }
+
+    /// Test that a single subrun comes back with its filters, binning and label.
+    #[test]
+    fn test_filter_save_round_trip() {
+        let (_file, path) = temp_file();
+        FilterSave {
+            filters: filters(1.0, 2.0),
+            hist_settings: HistogramSettings::new(&Histogram::with_bins(100, 2000, 32)),
+            label: Some("my_favourite".to_string()),
+            extras: serde_json::Value::Null,
+        }
+        .save(path.clone())
+        .unwrap();
+
+        let loaded = FilterSave::load(path).unwrap();
+
+        assert_eq!(loaded.filters, filters(1.0, 2.0));
+        assert_eq!(loaded.hist_settings.min_time, 100);
+        assert_eq!(loaded.hist_settings.max_time, 2000);
+        assert_eq!(loaded.hist_settings.n_bins, 32);
+        assert_eq!(loaded.label, Some("my_favourite".to_string()));
+    }
+
+    /// Test that extras are written to the file.
+    #[test]
+    fn test_extras_are_written_to_the_file() {
+        let (_file, path) = temp_file();
+        FilterSave {
+            filters: Filters::new(),
+            hist_settings: HistogramSettings::new(&Histogram::new()),
+            label: None,
+            extras: json!({"colour": "red"}),
+        }
+        .save(path.clone())
+        .unwrap();
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["extras"], json!({"colour": "red"}));
+    }
+
+    /// Test that loading a FilterSave as a MultiSave errors.
+    #[test]
+    fn test_loading_a_single_save_as_a_multi_save_errors() {
+        let (_file, path) = temp_file();
+        FilterSave {
+            filters: Filters::new(),
+            hist_settings: HistogramSettings::new(&Histogram::new()),
+            label: None,
+            extras: serde_json::Value::Null,
+        }
+        .save(path.clone())
+        .unwrap();
+
+        assert!(MultiSave::load(path).is_err());
+    }
+
+    /// Test that loading a MultiSave as a FilterSave errors.
+    #[test]
+    fn test_loading_a_multi_save_as_a_single_save_errors() {
+        let (_file, path) = temp_file();
+        MultiSave {
+            filters: vec![Filters::new()],
+            hist_settings: vec![HistogramSettings::new(&Histogram::new())],
+            labels: vec![None],
+            extras: serde_json::Value::Null,
+        }
+        .save(path.clone())
+        .unwrap();
+
+        assert!(FilterSave::load(path).is_err());
+    }
+}

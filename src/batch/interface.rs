@@ -2847,4 +2847,96 @@ mod tests {
         assert!(filename.exists());
         assert!(batch.stale_indices(&[0, 1]).is_empty());
     }
+
+    /// Save one filter set of a freshly built batch to `path`, having first
+    /// given it a filter, a binning and (optionally) a label it can be
+    /// recognised by once it comes back.
+    ///
+    /// Returns the filters that were written, to compare the load against.
+    fn write_filter_file(path: &std::path::Path, label: Option<&str>) -> Filters {
+        let mut batch = make_batch(1);
+        batch
+            .add_time_filter(FilterIndex::Index(0), "window".to_string(), 1.0, 2.0)
+            .unwrap();
+        batch
+            .set_histogram_settings(FilterIndex::Index(0), 0.5, 2.5, 16)
+            .unwrap();
+        if let Some(label) = label {
+            batch.set_label(0, Some(label.to_string())).unwrap();
+        }
+        batch
+            .save_filters(
+                FilterIndex::Index(0),
+                serde_json::Value::Null,
+                path.to_str().unwrap().to_string(),
+            )
+            .unwrap();
+        batch.filters[0].clone()
+    }
+
+    /// Test that a saved filter set comes back into the index it is loaded
+    /// into, leaving the other filter sets alone.
+    #[test]
+    fn test_save_and_load_filters_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filters.json");
+        let saved = write_filter_file(&path, None);
+
+        let mut batch = make_batch(3);
+        batch
+            .load_filters(FilterIndex::Index(1), path.to_str().unwrap().to_string())
+            .unwrap();
+
+        assert_eq!(batch.filters[1], saved);
+        assert_eq!(batch.filters[0], Filters::new());
+        assert_eq!(batch.filters[2], Filters::new());
+    }
+
+    /// Test that loading 'all' resizes the batch to the number of filter
+    /// sets in the file, bookkeeping arrays included.
+    #[test]
+    fn test_load_all_filters_resizes_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filters.json");
+        let filename = path.to_str().unwrap().to_string();
+
+        let mut source = make_batch(3);
+        source
+            .add_time_filter(FilterIndex::Index(2), "window".to_string(), 1.0, 2.0)
+            .unwrap();
+        source
+            .set_histogram_settings(FilterIndex::Index(2), 0.5, 2.5, 16)
+            .unwrap();
+        source.set_label(1, Some("second".to_string())).unwrap();
+        source
+            .save_all_filters(serde_json::Value::Null, filename.clone())
+            .unwrap();
+
+        let mut batch = make_batch(1);
+        batch.load_filters(FilterIndex::All, filename).unwrap();
+
+        assert_eq!(batch.__len__(), 3);
+        assert_eq!(batch.results.len(), 3);
+        assert_eq!(batch.data_changed.len(), 3);
+        assert!(batch.data_changed.iter().all(|&changed| changed));
+        assert_eq!(batch.filters, source.filters);
+        assert_eq!(batch.labels(), vec![None, Some("second".to_string()), None]);
+        assert_eq!(batch.results[2].n_bins, 16);
+        assert_eq!(batch.results[2].max_time, 2500);
+    }
+
+    /// Test that loading a single-set file as 'all' errors, as the two
+    /// layouts are not interchangeable.
+    #[test]
+    fn test_loading_a_single_save_as_all_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filters.json");
+        write_filter_file(&path, None);
+
+        let mut batch = make_batch(2);
+        assert!(batch
+            .load_filters(FilterIndex::All, path.to_str().unwrap().to_string())
+            .is_err());
+        assert_eq!(batch.__len__(), 2);
+    }
 }
