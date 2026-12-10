@@ -367,7 +367,8 @@ impl Data {
     /// filename: str
     ///     The filename for the saved file.
     fn save_filters(&self, filename: String) -> Result<()> {
-        self.inner.save_filters(0, filename)
+        self.inner
+            .save_filters(FilterIndex::Index(0), serde_json::Value::Null, filename)
     }
 
     /// Load a set of filters from a file.
@@ -377,7 +378,7 @@ impl Data {
     /// filename: str
     ///     The filename for the filters.
     fn load_filters(&mut self, filename: String) -> Result<()> {
-        self.inner.load_filters(0, filename)
+        self.inner.load_filters(FilterIndex::Index(0), filename)
     }
 
     fn __repr__(&self) -> String {

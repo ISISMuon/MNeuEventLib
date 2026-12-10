@@ -74,3 +74,46 @@ class TestRealFile:
         real_data.calculate()
 
         assert 0 < real_data.get_histogram().sum() < unfiltered
+
+
+class TestSaveFilters:
+    """
+    Saving and reloading a `Data`'s filters.
+
+    `Data` is a single filter set, so it saves the same file a `BatchData`
+    does for one index; only the round trip is checked here.
+    """
+
+    def test_round_trip_restores_the_filters(self, mock_data, mock, mock_path, tmp_path):
+        """Test that saved filters come back and are applied on calculation."""
+        path = str(tmp_path / "filters.json")
+        mock_data.add_time_filter("window", 1.0, 2.0)
+        mock_data.save_filters(path)
+
+        loaded = Data(mock_path, n_spec=mock.n_spec)
+        loaded.load_filters(path)
+        loaded.calculate()
+
+        np.testing.assert_array_equal(
+            loaded.get_histogram(), mock.expected_hist(frames=(1, 2))
+        )
+
+    def test_round_trip_restores_the_binning(self, mock_data, mock, mock_path, tmp_path):
+        """Test that a `Data` with no settings of its own takes the saved ones."""
+        path = str(tmp_path / "filters.json")
+        mock_data.save_filters(path)
+
+        loaded = Data(mock_path, n_spec=mock.n_spec)
+        loaded.load_filters(path)
+        loaded.calculate()
+
+        assert loaded.get_histogram().shape == (
+            mock.n_periods,
+            mock.n_spec,
+            mock.hist_bins,
+        )
+
+    def test_loading_a_missing_file_raises(self, mock_data, tmp_path):
+        """Test that loading a file that does not exist raises."""
+        with pytest.raises(RuntimeError):
+            mock_data.load_filters(str(tmp_path / "nope.json"))
