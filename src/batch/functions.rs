@@ -66,6 +66,24 @@ pub fn time_range(name: String, start: f64, end: f64, step: f64) -> Result<Batch
     Ok(data)
 }
 
+/// Create a batch of subruns, each of which has one time filter of range `point` ± `error`,
+///
+/// Parameters
+/// ----------
+/// name: str
+///     The name of the time filter. Must be unique within each subrun.
+/// points: list[float]
+///     The centre of each subrun's time filter.
+/// error: float
+///     The half-width of every subrun's time filter.
+#[pyfunction]
+pub fn time_points(name: String, points: Vec<f64>, error: f64) -> Result<BatchData> {
+    let mut data = BatchData::empty(points.len());
+    let pairs: Vec<(f64, f64)> = points.iter().map(|p| (p - error, p + error)).collect();
+    data.pairs_to_time_filters(name, &pairs)?;
+    Ok(data)
+}
+
 /// Add a sample log filter to every filter set, splitting the range from
 /// `start` to `end` into evenly-spaced consecutive log filters, one per
 /// filter set.
@@ -144,6 +162,26 @@ pub fn slog_range(name: String, log: String, start: f64, end: f64, step: f64) ->
     let array = Array1::range(start, end, step);
     let mut data = BatchData::empty(array.len() - 1);
     data.array_to_log_filters(name, log, array)?;
+    Ok(data)
+}
+
+/// Create a batch of subruns, each of which has one sample log filter of range `point` ± `error`,
+///
+/// Parameters
+/// ----------
+/// name: str
+///     The name of the log filter. Must be unique within each subrun.
+/// log: str
+///     The sample log in the data to which the filters apply.
+/// points: list[float]
+///     The centre of each subrun's log filter.
+/// error: float
+///     The half-width of every subrun's log filter.
+#[pyfunction]
+pub fn slog_points(name: String, log: String, points: Vec<f64>, error: f64) -> Result<BatchData> {
+    let mut data = BatchData::empty(points.len());
+    let pairs: Vec<(f64, f64)> = points.iter().map(|p| (p - error, p + error)).collect();
+    data.pairs_to_log_filters(name, log, &pairs)?;
     Ok(data)
 }
 
@@ -292,5 +330,44 @@ mod tests {
             log_bounds(&data, "lf"),
             vec![(0., 0.5), (0.5, 1.), (1., 1.5)],
         );
+    }
+
+    /// time_points should give one filter set per point, each holding one
+    /// time filter spanning the point plus or minus the error.
+    #[test]
+    fn test_time_points() {
+        let data = time_points("f".to_string(), vec![2., 3., 4.], 0.1).unwrap();
+
+        assert_eq!(data.__len__(), 3);
+        assert_close_ns(
+            time_bounds(&data),
+            vec![
+                (1.9f64.to_ns(), 2.1f64.to_ns()),
+                (2.9f64.to_ns(), 3.1f64.to_ns()),
+                (3.9f64.to_ns(), 4.1f64.to_ns()),
+            ],
+        );
+    }
+
+    /// slog_points should give one filter set per point, each holding one
+    /// log filter spanning the point plus or minus the error.
+    #[test]
+    fn test_slog_points() {
+        let data =
+            slog_points("lf".to_string(), "temp".to_string(), vec![2., 3., 4.], 0.1).unwrap();
+
+        assert_eq!(data.__len__(), 3);
+        assert_close(
+            log_bounds(&data, "lf"),
+            vec![(1.9, 2.1), (2.9, 3.1), (3.9, 4.1)],
+        );
+    }
+
+    /// A zero error would give empty filters, so the bounds validation
+    /// should reject it.
+    #[test]
+    fn test_points_reject_zero_error() {
+        assert!(time_points("f".to_string(), vec![2.], 0.).is_err());
+        assert!(slog_points("lf".to_string(), "temp".to_string(), vec![2.], 0.).is_err());
     }
 }

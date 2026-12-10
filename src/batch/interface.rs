@@ -1248,6 +1248,50 @@ impl BatchData {
         Ok(())
     }
 
+    /// Turn a sequence of (start, end) pairs into one time filter per batch.
+    ///
+    /// Parameters
+    /// ----------
+    /// name: String
+    ///     The name of the filters.
+    /// pairs: &[(f64, f64)]
+    ///     The (start, end) bounds of each batch's filter, in batch order.
+    pub fn pairs_to_time_filters(&mut self, name: String, pairs: &[(f64, f64)]) -> Result<()> {
+        for (i, (start, end)) in pairs.iter().enumerate() {
+            self.add_time_filter(FilterIndex::Index(i), name.clone(), *start, *end)?
+        }
+        Ok(())
+    }
+
+    /// Turn a sequence of (lower, upper) pairs into one sample log filter
+    /// per batch.
+    ///
+    /// Parameters
+    /// ----------
+    /// name: String
+    ///     The name of the filters.
+    /// log: String
+    ///     The log to which the filters apply.
+    /// pairs: &[(f64, f64)]
+    ///     The (lower, upper) bounds of each batch's filter, in batch order.
+    pub fn pairs_to_log_filters(
+        &mut self,
+        name: String,
+        log: String,
+        pairs: &[(f64, f64)],
+    ) -> Result<()> {
+        for (i, (lower, upper)) in pairs.iter().enumerate() {
+            self.add_log_filter(
+                FilterIndex::Index(i),
+                name.clone(),
+                log.clone(),
+                *lower,
+                *upper,
+            )?
+        }
+        Ok(())
+    }
+
     /// Check that an array holds enough elements to bound every batch.
     ///
     /// Parameters
