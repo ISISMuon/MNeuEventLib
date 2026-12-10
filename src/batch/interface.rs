@@ -4,6 +4,7 @@ use crate::data::save::sanitise::nexus_data::{
     add_default_metadata_v2, add_default_metadata_v3, get_default_ref_file_path, get_period_info,
 };
 use crate::data::{NexusData, SaveFile, WiMDAFile};
+use crate::filters::save::{FilterSave, HistogramSettings, MultiSave, SaveFilters};
 use crate::filters::Filters;
 use crate::stats::Histogram;
 use anyhow::{Error, Result};
@@ -885,30 +886,67 @@ impl BatchData {
         }
     }
 
-    /// Save a set of filters to a file.
+    /// Save a subrun's filter data to a file.
     ///
     /// Parameters
     /// ----------
     /// index: usize
-    ///     The index of a specific filter set.
+    ///     The index or label of the subrun to save (or all subruns if 'all')
     /// filename: str
     ///     The filename for the saved file.
-    pub fn save_filters(&self, index: usize, filename: String) -> Result<()> {
-        self.filters[index].save(filename)
+    /// extras: dict, optional
+    ///     Any extra information to save to the filter file. This will not be read by
+    ///     `load_filters`.
+    #[pyo3(name = "save_filters", signature = (index, filename, extras=None))]
+    pub fn save_filters_py(
+        &self,
+        index: FilterIndex,
+        filename: String,
+        extras: Option<&Bound<'_, PyDict>>,
+    ) -> Result<()> {
+        let extras_json = match extras {
+            Some(extras) => pythonize::depythonize(extras)?,
+            None => serde_json::Value::Null,
+        };
+        match index {
+            FilterIndex::All => self.save_all_filters(extras_json, filename),
+            _ => self.save_filters(index, extras_json, filename),
+        }
     }
 
-    /// Load a set of filters from a file.
+    /// Load a subrun's filter data from file.
     ///
     /// Parameters
     /// ----------
     /// index: usize
-    ///     The index to load the filter set into.
+    ///     The index or label of the subrun to save (or all subruns if 'all')
     /// filename: str
-    ///     The filename for the filters.
-    pub fn load_filters(&mut self, index: usize, filename: String) -> Result<()> {
-        let filter_set = Filters::load(filename)?;
-        self.filters[index] = filter_set;
-        self.data_changed[index] = true;
+    ///     The filename for the saved file.
+    pub fn load_filters(&mut self, index: FilterIndex, filename: String) -> Result<()> {
+        if matches!(index, FilterIndex::All) {
+            let filter_data = MultiSave::load(filename)?;
+            self.filters = filter_data.filters;
+            self.results = filter_data
+                .hist_settings
+                .into_iter()
+                .map(|hist_settings| hist_settings.into())
+                .collect();
+            self.labels = filter_data.labels;
+            // the file decides how many filter sets there are, so `data_changed`
+            // has to be rebuilt at the new length, not just overwritten
+            self.data_changed = vec![true; self.filters.len()];
+        } else {
+            // this loop will always only have one iteration (as it is not All)
+            for i in self.resolve_indices(&index)? {
+                let filter_data = FilterSave::load(filename.clone())?;
+                self.filters[i] = filter_data.filters;
+                self.results[i] = filter_data.hist_settings.into();
+                self.labels[i] = filter_data.label;
+                // the loaded filters are not the ones the current result was
+                // calculated from, so it has to be recalculated
+                self.mark_changed(i);
+            }
+        }
         Ok(())
     }
 
@@ -1161,6 +1199,54 @@ impl BatchData {
                 "Index {index} out of range: only {} filter sets exist.",
                 self.filters.len()
             )));
+        }
+        Ok(())
+    }
+
+    /// Save filters for all subruns to a file.
+    ///
+    /// Parameters
+    /// ----------
+    /// extras: serde_json::Value
+    ///     Any extra information to save.
+    /// filename: str
+    ///     The filename to which the subruns are saved.
+    fn save_all_filters(&self, extras: serde_json::Value, filename: String) -> Result<()> {
+        let hist_settings = self.results.iter().map(HistogramSettings::new).collect();
+        let save_data = MultiSave {
+            filters: self.filters.clone(),
+            hist_settings,
+            labels: self.labels.clone(),
+            extras,
+        };
+        save_data.save(filename)
+    }
+
+    /// Save one subrun's filter information to a file.
+    ///
+    /// Parameters
+    /// ----------
+    /// index: FilterIndex
+    ///     The index to save.
+    /// extras: serde_json::Value
+    ///     Any extra information to save.
+    /// filename: str
+    ///     The filename to which the subrun is saved.
+    pub fn save_filters(
+        &self,
+        index: FilterIndex,
+        extras: serde_json::Value,
+        filename: String,
+    ) -> Result<()> {
+        for i in &self.resolve_indices(&index)? {
+            let hist_settings = HistogramSettings::new(&self.results[*i]);
+            let save_data = FilterSave {
+                filters: self.filters[*i].clone(),
+                hist_settings,
+                label: self.labels[*i].clone(),
+                extras: extras.clone(),
+            };
+            save_data.save(filename.clone())?
         }
         Ok(())
     }
