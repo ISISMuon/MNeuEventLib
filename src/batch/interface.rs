@@ -790,7 +790,8 @@ impl BatchData {
     /// ----------
     /// index: int | str
     ///     The index or label of the filter set/result to save. If 'all',
-    ///     an index number will be appended to each filename.
+    ///     a batch number will be appended to each filename, counting from
+    ///     1 and zero-padded to three digits (e.g. `out_001.nxs`).
     /// filename: str
     ///     The filename for the saved file.
     /// default: bool
@@ -861,12 +862,14 @@ impl BatchData {
                 return Ok(());
             }
 
-            // when saving every filter set separately, each one gets its index
-            // appended to the filename so the files don't overwrite each other
+            // when saving every filter set separately, each one gets a number
+            // appended to the filename so the files don't overwrite each other.
+            // numbers are 1-based and zero-padded to three digits (wider only
+            // if there are more than 999 batches) so they sort lexically
             let number_files = matches!(index, FilterIndex::All);
             for i in indices {
                 let output_name = if number_files {
-                    format!("{filename_stem}_{i}.nxs")
+                    format!("{filename_stem}_{:03}.nxs", i + 1)
                 } else {
                     format!("{filename_stem}.nxs")
                 };
@@ -2703,7 +2706,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(!dir.path().join("out_0.nxs").exists());
+        assert!(!dir.path().join("out_001.nxs").exists());
         let output = hdf5::File::open(&filename).unwrap();
         assert_eq!(
             output.member_names().unwrap(),
@@ -2712,7 +2715,7 @@ mod tests {
     }
 
     /// Saving all batches without `nexus_v3` should write one file per
-    /// batch, suffixed with the batch index.
+    /// batch, suffixed with a 1-based, zero-padded batch number.
     #[test]
     fn test_save_all_separate_files() {
         let _guard = crate::test_utils::lock_hdf5_test();
@@ -2733,8 +2736,8 @@ mod tests {
             .unwrap();
 
         assert!(!dir.path().join("out.nxs").exists());
-        for i in 0..3 {
-            let output = hdf5::File::open(dir.path().join(format!("out_{i}.nxs"))).unwrap();
+        for name in ["out_001.nxs", "out_002.nxs", "out_003.nxs"] {
+            let output = hdf5::File::open(dir.path().join(name)).unwrap();
             assert_eq!(output.member_names().unwrap(), vec!["raw_data_1"]);
         }
     }
