@@ -2,14 +2,44 @@ name: Docs
 
 on:
   push:
-    branches: [main]
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
+  build:
+    name: Build the docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+
+      # nbsphinx shells out to pandoc to convert the notebooks' markdown cells.
+      - name: Install pandoc
+        run: sudo apt-get update && sudo apt-get install -y pandoc
+
+      # The notebooks are stored without outputs, so nbsphinx executes them
+      # during the build: the extension module has to be importable.
+      - name: Install MNeuEventLib and the docs dependencies
+        run: pip install '.[docs]'
+
+      # Mirrors the pre_build job in .readthedocs.yaml: api.rst redirects into
+      # this tree. Rustdoc warnings are not fatal here; Sphinx's are.
+      - name: Build the Rust API reference
+        run: cargo doc --document-private-items --no-deps --target-dir "./docs/source/_static/api/"
+
+      - name: Build the HTML, warnings as errors
+        run: sphinx-build -W -b html docs/source docs/build/html
+
   readthedocs:
     name: Trigger Read the Docs build
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:

@@ -20,7 +20,7 @@ license = "BSD-3-Clause"
 
 [project.optional-dependencies]
 # Dependencies required to build the documentation.
-docs = ["ipykernel", "nbsphinx"]
+docs = ["sphinx", "ipykernel", "nbsphinx"]
 # Dependencies required to run the Python test suite.
 # h5py is used to build NeXuS files to test against.
 test = ["pytest", "h5py"]
