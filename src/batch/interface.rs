@@ -851,7 +851,10 @@ impl BatchData {
                     .filters
                     .par_iter()
                     .zip(self.results.par_iter())
-                    .map(|(filters, results)| WiMDAFile::new(dataset, filters, results))
+                    .zip(self.labels.par_iter())
+                    .map(|((filters, results), label)| {
+                        WiMDAFile::new(dataset, filters, results, label.clone())
+                    })
                     .collect::<Result<Vec<WiMDAFile>>>()?;
                 let output_name = format!("{filename_stem}.nxs");
                 save_data.save_file(&output_name, &dataset.file)?;
@@ -871,7 +874,12 @@ impl BatchData {
                 } else {
                     format!("{filename_stem}.nxs")
                 };
-                let wimda_file = WiMDAFile::new(dataset, &self.filters[i], &self.results[i])?;
+                let wimda_file = WiMDAFile::new(
+                    dataset,
+                    &self.filters[i],
+                    &self.results[i],
+                    self.labels[i].clone(),
+                )?;
                 wimda_file.save_file(&output_name, &dataset.file)?;
                 if autofill {
                     add_default_metadata_v2(&output_name, &ref_file_str, &shapes)?;
