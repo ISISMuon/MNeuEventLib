@@ -241,7 +241,7 @@ def test_mantid_workflow_Load_batch_multi():
     del result
     gc.collect()  # force Rust drop to release file handle (Windows WinError 32)
     for k in range(4):
-        hist_file_k = os.path.join(dir_path, f'HIFI103_{k+1}.nxs')
+        hist_file_k = os.path.join(dir_path, f'HIFI103_{k+1:03d}.nxs')
         # mantid workflow
         result_k = Load(Filename=hist_file_k, deadtimeTable='deadtimes')
         mantid_workflow(result_k, periods)
@@ -273,7 +273,7 @@ def test_mantid_workflow_LoadMuonNexusv2_batch_multi():
     del data
     gc.collect()  # force Rust drop to release file handle (Windows WinError 32)
     for k in range(4):
-        hist_file_k = os.path.join(dir_path, f'HIFI203_{k+1}.nxs')
+        hist_file_k = os.path.join(dir_path, f'HIFI203_{k+1:03d}.nxs')
         # mantid workflow
         result_k = LoadMuonNexusV2(Filename=hist_file_k, deadtimeTable='deadtimes')
         mantid_workflow(result_k, periods)
@@ -307,7 +307,7 @@ def test_mantid_workflow_Load_batch_single():
     gc.collect()  # force Rust drop to release file handle (Windows WinError 32)
 
     for k in range(4):
-        hist_file_k = os.path.join(dir_path, f'HIFI303_{k+1}.nxs')
+        hist_file_k = os.path.join(dir_path, f'HIFI303_{k+1:03d}.nxs')
         # mantid workflow
         result_k = Load(Filename=hist_file_k, deadtimeTable='deadtimes')
         mantid_workflow(result_k, periods)
@@ -343,7 +343,7 @@ def test_mantid_workflow_LoadMuonNexusv2_batch_single():
     gc.collect()  # force Rust drop to release file handle (Windows WinError 32)
 
     for k in range(4):
-        hist_file_k = os.path.join(dir_path, f'HIFI403_{k+1}.nxs')
+        hist_file_k = os.path.join(dir_path, f'HIFI403_{k+1:03d}.nxs')
         # mantid workflow
         result_k = LoadMuonNexusV2(Filename=hist_file_k, deadtimeTable='deadtimes')
  
