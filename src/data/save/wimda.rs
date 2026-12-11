@@ -62,7 +62,7 @@ pub struct WiMDAFile {
 
 impl WiMDAFile {
     pub fn new(dataset: &NexusData, filters: &Filters, results: &Histogram) -> Result<WiMDAFile> {
-        let unfiltered_frames = dataset.periods.size() as u32;
+        let unfiltered_frames = dataset.periods.len() as u32;
         // raw frames is all frames that have not been filtered,
         // good frames is all frames that have not been filtered or vetoed
         let raw_frames = results.n_frames.iter().sum::<u32>();
@@ -79,7 +79,7 @@ impl WiMDAFile {
 
         let periods = Periods::new(results);
 
-        let frame_start_times: Array1<u64> = dataset.frame_times.read_1d()?;
+        let frame_start_times: Array1<u64> = dataset.read_frame_times()?;
         let selog = get_all_sample_logs(dataset, filters, results.run_end(&frame_start_times))?;
 
         let filter_string = serde_json::to_string_pretty(filters)?;

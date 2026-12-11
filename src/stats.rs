@@ -2,6 +2,7 @@ use std::cmp::min;
 use std::iter::Iterator;
 
 use anyhow::{Error, Result};
+use hdf5::types::TypeDescriptor;
 use ndarray::{s, Array1, Array3};
 
 use crate::consts::{
@@ -33,6 +34,7 @@ struct Accumulator {
 }
 
 impl Accumulator {
+    /// Create a new zeroed Accumulator.
     fn zeros(n_periods: usize, n_spec: usize, n_bins: usize) -> Accumulator {
         Accumulator {
             hist: Array3::zeros((n_periods, n_spec, n_bins)),
@@ -40,6 +42,8 @@ impl Accumulator {
         }
     }
 
+    #[allow(dead_code)]
+    /// Merge counts from another accumulator into this one.
     fn merge(&mut self, other: &Accumulator) {
         if other.n > 0 {
             self.hist += &other.hist;
@@ -56,6 +60,11 @@ impl Default for Histogram {
 
 impl Histogram {
     /// Create an empty histogram with the default binning.
+    ///
+    /// Returns
+    /// -------
+    /// Histogram
+    ///     A new default Histogram instance.
     pub fn new() -> Histogram {
         Histogram::with_bins(
             DEFAULT_HIST_MIN_TIME,
@@ -65,6 +74,20 @@ impl Histogram {
     }
 
     /// Create an empty histogram with custom binning.
+    ///
+    /// Parameters
+    /// ----------
+    /// min_time: u32
+    ///     The minimum time bound in nanoseconds.
+    /// max_time: u32
+    ///     The maximum time bound in nanoseconds.
+    /// n_bins: usize
+    ///     The number of time bins.
+    ///
+    /// Returns
+    /// -------
+    /// Histogram
+    ///     A new Histogram instance with the specified bin settings.
     pub fn with_bins(min_time: u32, max_time: u32, n_bins: usize) -> Histogram {
         // note min_time and max_time are given as microseconds
         Histogram {
@@ -86,14 +109,37 @@ impl Histogram {
     }
     /// Estimate the end of the run, as the end of the histogram window after the last frame
     /// starts (only frame starts are stored, not ends).
+    ///
+    /// Parameters
+    /// ----------
+    /// frame_start_times: &Array1<u64>
+    ///     The start times of each frame in nanoseconds.
+    ///
+    /// Returns
+    /// -------
+    /// u64
+    ///     The estimated run end time in nanoseconds.
     pub fn run_end(&self, frame_start_times: &Array1<u64>) -> u64 {
         frame_start_times.last().unwrap() + self.max_time as u64
     }
 
+    /// Calculate the histogram for the given dataset and filters.
+    ///
+    /// Parameters
+    /// ----------
+    /// data: &NexusData
+    ///     The NeXus dataset to process.
+    /// filters: &Filters
+    ///     The filters to apply during calculation.
+    ///
+    /// Returns
+    /// -------
+    /// Result<Histogram>
+    ///     The calculated histogram result.
     pub fn calculate(&self, data: &NexusData, filters: &Filters) -> Result<Histogram> {
         // get period data
-        let periods: Array1<u32> = data.periods.read_1d()?;
-        let n_periods = (periods.iter().max().unwrap() + 1) as usize;
+        let periods = data.periods.clone();
+        let n_periods = (*periods.iter().max().unwrap_or(&0) + 1) as usize;
 
         // set up data to parse things recorded by frame rather than by event
         let start_index: Array1<usize> = data.frames.read_1d()?;
@@ -103,7 +149,7 @@ impl Histogram {
 
         let filters_exist = !time_starts.is_empty() || !filters.sample_log_filters.is_empty();
 
-        let frame_start_times: Array1<u64> = data.frame_times.read_1d()?;
+        let frame_start_times: Array1<u64> = data.read_frame_times()?;
 
         let run_end = self.run_end(&frame_start_times);
 
@@ -188,6 +234,20 @@ impl Histogram {
 }
 
 /// Calculate the number of kept frames for each period.
+///
+/// Parameters
+/// ----------
+/// periods: &Array1<u32>
+///     The period number corresponding to each frame.
+/// n_periods: usize
+///     The total number of periods.
+/// weights: &Weights
+///     The boolean frame weights indicating kept frames.
+///
+/// Returns
+/// -------
+/// Vec<u32>
+///     The count of kept frames for each period.
 pub fn get_period_frames(periods: &Array1<u32>, n_periods: usize, weights: &Weights) -> Vec<u32> {
     let mut output = vec![0; n_periods];
     for (k, period) in periods.iter().enumerate() {
@@ -199,6 +259,18 @@ pub fn get_period_frames(periods: &Array1<u32>, n_periods: usize, weights: &Weig
 }
 
 /// Get the start and end times of the (optionally filtered) experiment.
+///
+/// Parameters
+/// ----------
+/// weights: Weights
+///     The frame weights indicating kept frames.
+/// frame_start_times: Array1<u64>
+///     The start time of each frame in nanoseconds.
+///
+/// Returns
+/// -------
+/// (u64, u64)
+///     A tuple containing the start time of the first kept frame and end time of the last kept frame.
 pub fn get_experiment_times(weights: Weights, frame_start_times: Array1<u64>) -> (u64, u64) {
     match (weights.get_first_one(), weights.get_last_one()) {
         (Some(first), Some(last)) => (frame_start_times[first], frame_start_times[last]),
@@ -226,6 +298,32 @@ struct ChunkData {
 }
 
 /// Calculate histograms and output the result using a pipelined reader and lock-free parallel workers.
+///
+/// Parameters
+/// ----------
+/// dataset: &NexusData
+///     The dataset to read events from.
+/// min_time: u32
+///     The minimum time bound in nanoseconds.
+/// max_time: u32
+///     The maximum time bound in nanoseconds.
+/// n_bins: usize
+///     The number of time bins.
+/// n_periods: usize
+///     The total number of periods.
+/// periods: Array1<u32>
+///     The period array for the frames.
+/// min_ampl: Array1<f64>
+///     The minimum amplitude threshold for each detector.
+/// weights: &Weights
+///     The frame weights mask.
+/// start_index: Array1<usize>
+///     The starting event index for each frame.
+///
+/// Returns
+/// -------
+/// Histogram
+///     The accumulated histogram result.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_histograms(
@@ -240,8 +338,8 @@ pub fn calculate_histograms(
     start_index: Array1<usize>,
 ) -> Histogram {
     // Precompute reciprocal of bin width to replace inner loop floating-point divisions with fast multiplications
-    let bin_width: f32 = (max_time - min_time) as f32 / n_bins as f32;
-    let inv_bin_width: f32 = 1.0f32 / bin_width;
+    let bin_width: f64 = (max_time - min_time) as f64 / n_bins as f64;
+    let inv_bin_width: f64 = 1.0f64 / bin_width;
     let has_amp_filter = min_ampl.iter().any(|&threshold| threshold > 0.0);
 
     let frame_starts = &start_index;
@@ -249,31 +347,42 @@ pub fn calculate_histograms(
     let min_ampl_ref = &min_ampl;
     let n_spec = dataset.n_spec;
 
-    let total_chunks = if dataset.chunk_size > 0 {
-        dataset.n_events.div_ceil(dataset.chunk_size)
-    } else {
-        1
+    // Bounded channel to decouple sequential HDF5 I/O from histogramming
+    let is_float_times = match dataset.times.dtype() {
+        Ok(dt) => matches!(dt.to_descriptor(), Ok(TypeDescriptor::Float(_))),
+        Err(_) => false,
     };
-    let num_workers = rayon::current_num_threads().clamp(1, total_chunks.max(1));
 
-    // Bounded channel to decouple sequential HDF5 I/O from parallel CPU histogramming
     let (chunk_sender, chunk_receiver) = std::sync::mpsc::sync_channel::<ChunkData>(4);
-    let shared_receiver = std::sync::Arc::new(std::sync::Mutex::new(chunk_receiver));
 
     let final_accumulator = std::thread::scope(|scope| {
-        // Dedicated sequential HDF5 reader thread: eliminates HDF5 C global mutex contention
+        // Dedicated sequential HDF5 reader thread
         scope.spawn(move || {
             for start_index in (0..dataset.n_events).step_by(dataset.chunk_size) {
                 let end_index = min(start_index + dataset.chunk_size, dataset.n_events);
                 let array_slice = s![start_index..end_index];
-                let ampl: Array1<f64> = dataset
-                    .ampl
-                    .read_slice_1d(array_slice)
-                    .expect("Failed to read amplitudes from dataset.");
-                let times: Array1<u32> = dataset
-                    .times
-                    .read_slice_1d(array_slice)
-                    .expect("Failed to read times from dataset.");
+                let ampl: Array1<f64> = if has_amp_filter {
+                    match &dataset.ampl {
+                        Some(ds) => ds
+                            .read_slice_1d(array_slice)
+                            .expect("Failed to read amplitudes from dataset."),
+                        None => Array1::<f64>::ones(end_index - start_index),
+                    }
+                } else {
+                    Array1::<f64>::zeros(0)
+                };
+                let times: Array1<u32> = if is_float_times {
+                    let raw_times: Array1<f64> = dataset
+                        .times
+                        .read_slice_1d(array_slice)
+                        .expect("Failed to read times from dataset.");
+                    raw_times.mapv(|t| (t * 1000.0).round() as u32)
+                } else {
+                    dataset
+                        .times
+                        .read_slice_1d(array_slice)
+                        .expect("Failed to read times from dataset.")
+                };
                 let specs: Array1<u32> = dataset
                     .specs
                     .read_slice_1d(array_slice)
@@ -298,49 +407,25 @@ pub fn calculate_histograms(
             }
         });
 
-        // Worker threads pull pre-read chunk buffers asynchronously and accumulate thread-locally
-        let mut worker_handles = Vec::with_capacity(num_workers);
-        for _ in 0..num_workers {
-            let thread_receiver = std::sync::Arc::clone(&shared_receiver);
-            let handle = scope.spawn(move || {
-                let mut local_accumulator = Accumulator::zeros(n_periods, n_spec, n_bins);
-                loop {
-                    let next_chunk = {
-                        let locked_receiver = thread_receiver.lock().unwrap();
-                        locked_receiver.recv().ok()
-                    };
-                    match next_chunk {
-                        Some(chunk) => {
-                            make_histogram(
-                                &mut local_accumulator,
-                                &chunk,
-                                periods_ref,
-                                min_ampl_ref,
-                                weights,
-                                frame_starts,
-                                min_time,
-                                max_time,
-                                inv_bin_width,
-                                n_bins,
-                                n_spec,
-                                has_amp_filter,
-                            );
-                        }
-                        None => break,
-                    }
-                }
-                local_accumulator
-            });
-            worker_handles.push(handle);
+        // Accumulate chunks directly into a single accumulator as they stream in
+        let mut accumulator = Accumulator::zeros(n_periods, n_spec, n_bins);
+        while let Ok(chunk) = chunk_receiver.recv() {
+            make_histogram(
+                &mut accumulator,
+                &chunk,
+                periods_ref,
+                min_ampl_ref,
+                weights,
+                frame_starts,
+                min_time,
+                max_time,
+                inv_bin_width,
+                n_bins,
+                n_spec,
+                has_amp_filter,
+            );
         }
-
-        // Merge thread-local accumulators at completion
-        let mut combined_accumulator = Accumulator::zeros(n_periods, n_spec, n_bins);
-        for handle in worker_handles {
-            let worker_acc = handle.join().unwrap();
-            combined_accumulator.merge(&worker_acc);
-        }
-        combined_accumulator
+        accumulator
     });
 
     let mut histogram = Histogram::with_bins(min_time, max_time, n_bins);
@@ -360,7 +445,7 @@ fn make_histogram(
     frame_starts: &Array1<usize>,
     min_time: u32,
     max_time: u32,
-    inv_bin_width: f32,
+    inv_bin_width: f64,
     n_bins: usize,
     n_spec: usize,
     has_amp_filter: bool,
@@ -410,9 +495,10 @@ fn make_histogram(
 
                 if event_time >= min_time
                     && event_time < max_time
+                    && spec_idx < n_spec
                     && pulse_amp > min_ampl_slice[spec_idx]
                 {
-                    let bin_idx = ((event_time - min_time) as f32 * inv_bin_width) as usize;
+                    let bin_idx = ((event_time - min_time) as f64 * inv_bin_width) as usize;
                     let bin_idx = min(bin_idx, n_bins - 1);
                     hist_slice[period_offset + spec_idx * n_bins + bin_idx] += 1;
                     total_events_accepted += 1;
@@ -444,8 +530,8 @@ fn make_histogram(
                 let event_time = times_slice[event_idx];
                 let spec_idx = specs_slice[event_idx] as usize;
 
-                if event_time >= min_time && event_time < max_time {
-                    let bin_idx = ((event_time - min_time) as f32 * inv_bin_width) as usize;
+                if event_time >= min_time && event_time < max_time && spec_idx < n_spec {
+                    let bin_idx = ((event_time - min_time) as f64 * inv_bin_width) as usize;
                     let bin_idx = min(bin_idx, n_bins - 1);
                     hist_slice[period_offset + spec_idx * n_bins + bin_idx] += 1;
                     total_events_accepted += 1;
@@ -476,11 +562,11 @@ mod tests {
         min_time: u32,
         max_time: u32,
         n_bins: usize,
-        width: f32,
+        width: f64,
     ) -> Accumulator {
         let mut acc = Accumulator::zeros(n_periods, n_spec, n_bins);
         let n_events = times.len();
-        let inv_width = 1.0f32 / width;
+        let inv_width = 1.0f64 / width;
         let has_amp_filter = min_ampl.iter().any(|&a| a > 0.0);
         let (lower_frame, upper_frame) = if start_index.is_empty() {
             (0, 0)
@@ -775,7 +861,7 @@ mod tests {
 
         // the same six events as two chunks into a single accumulator
         let mut split = Accumulator::zeros(1, 2, 3);
-        let inv_width = 1.0f32 / 1000.;
+        let inv_width = 1.0f64 / 1000.0;
         let has_amp_filter = min_ampl.iter().any(|&a| a > 0.0);
         for (start, end) in [(0, 3), (3, 6)] {
             let (lower_frame, upper_frame) = frame_range(&start_index, start, end);
@@ -912,6 +998,60 @@ mod tests {
         assert!(repr.contains("4 detectors"));
         assert!(repr.contains("3 bins"));
         assert!(repr.contains("20 events"));
+    }
+
+    /// Test calculate with floating-point event_time_offset (microsecond) and float event_time_zero (second).
+    #[test]
+    fn test_calculate_with_float_event_times() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = hdf5::File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+        let _logs = raw.create_group("selog").unwrap();
+
+        // 3 events: detector 0 at 1.0 us (1000 ns), detector 1 at 2.5 us (2500 ns), detector 0 at 0.5 us (500 ns)
+        let specs = Array1::<u32>::from_vec(vec![0, 1, 0]);
+        let times_us = Array1::<f32>::from_vec(vec![1.0, 2.5, 0.5]);
+        let frames = Array1::<u64>::from_vec(vec![0, 2]);
+        let frame_times_s = Array1::<f64>::from_vec(vec![0.1, 0.2]);
+
+        events
+            .new_dataset_builder()
+            .with_data(&specs)
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&times_us)
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&frames)
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&frame_times_s)
+            .create("event_time_zero")
+            .unwrap();
+
+        let loaded =
+            crate::data::NexusData::new(temp.path().to_str().unwrap().to_string(), 2, 1024)
+                .unwrap();
+        let hist = Histogram::with_bins(0, 3000, 3);
+        let filters = Filters::new();
+        let res = hist.calculate(&loaded, &filters).unwrap();
+
+        assert_eq!(res.n, 3);
+        // bin width = 1000 ns.
+        // event 0: spec 0, time 1000 ns -> bin 1
+        // event 1: spec 1, time 2500 ns -> bin 2
+        // event 2: spec 0, time 500 ns -> bin 0
+        assert_eq!(res.hist[[0, 0, 0]], 1);
+        assert_eq!(res.hist[[0, 0, 1]], 1);
+        assert_eq!(res.hist[[0, 1, 2]], 1);
     }
 
     /// Test `__repr__` for a calculated Histogram with multiple periods uses
