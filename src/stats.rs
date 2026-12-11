@@ -349,10 +349,7 @@ pub fn calculate_histograms(
 
     // Bounded channel to decouple sequential HDF5 I/O from histogramming
     let is_float_times = match dataset.times.dtype() {
-        Ok(dt) => match dt.to_descriptor() {
-            Ok(TypeDescriptor::Float(_)) => true,
-            _ => false,
-        },
+        Ok(dt) => matches!(dt.to_descriptor(), Ok(TypeDescriptor::Float(_))),
         Err(_) => false,
     };
 

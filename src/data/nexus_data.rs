@@ -456,6 +456,8 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
     use crate::test_utils::MockData;
     use hdf5::types::{VarLenAscii, VarLenUnicode};
@@ -490,7 +492,7 @@ mod tests {
         let (data, _guard) = test_data();
 
         assert!(data.sample_log_names.contains(&"Temp".to_string()));
-        assert!(data.sample_log_names.contains(&"Sample_Temp".to_string()));
+        assert_eq!(data.sample_log_names.len(), 1);
     }
 
     /// Test that a runlog can be loaded from mock data.
@@ -517,35 +519,49 @@ mod tests {
         }
     }
 
-    /// Test loading runlog metadata from ZOOM file when present.
+    /// Test loading runlog metadata with different data types without requiring external files.
     #[test]
-    fn test_load_zoom_runlog() {
-        let path = Path::new("ZOOM00040384.nxs");
-        if !path.exists() {
-            return;
-        }
-        let _guard = crate::test_utils::lock_hdf5_test();
-        let data = load_data(path, 64, 1048576).unwrap();
-        assert!(data.sample_log_names.contains(&"Sample_Temp".to_string()));
-        assert!(data.sample_log_names.contains(&"inst_time".to_string()));
+    fn test_load_runlog_metadata() {
+        let mock = MockData::new().unwrap();
+        mock.add_run_log(
+            "dae_beam_current",
+            Array1::from_vec(vec![0., 10., 20.]),
+            Array1::from_vec(vec![1.5f32, 2.5, 3.5]),
+        )
+        .unwrap();
+        mock.add_run_log(
+            "good_frames",
+            Array1::from_vec(vec![0., 10., 20.]),
+            Array1::from_vec(vec![100i32, 200, 300]),
+        )
+        .unwrap();
+        let data = mock.create(64, 1048576).unwrap();
 
-        let temp_log = data.get_sample_log(&"Sample_Temp".to_string()).unwrap();
-        assert_eq!(temp_log.name(), "Sample_Temp");
-        match temp_log {
+        assert!(data
+            .sample_log_names
+            .contains(&"dae_beam_current".to_string()));
+        assert!(data.sample_log_names.contains(&"good_frames".to_string()));
+
+        let beam_log = data
+            .get_sample_log(&"dae_beam_current".to_string())
+            .unwrap();
+        assert_eq!(beam_log.name(), "dae_beam_current");
+        match beam_log {
             SampleLog::F32(val_log) => {
-                assert_eq!(val_log.value.len(), 104);
+                assert_eq!(val_log.time, Array1::from_vec(vec![0., 10., 20.]));
+                assert_eq!(val_log.value, Array1::from_vec(vec![1.5f32, 2.5, 3.5]));
             }
-            _ => panic!("Expected SampleLog::F32 for ZOOM Sample_Temp"),
+            _ => panic!("Expected SampleLog::F32 for dae_beam_current"),
         }
 
-        let time_log = data.get_sample_log(&"inst_time".to_string()).unwrap();
-        assert_eq!(time_log.name(), "inst_time");
-        match time_log {
-            SampleLog::Str(val_log) => {
-                assert_eq!(val_log.value.len(), 104);
-                assert_eq!(val_log.value[0].to_string(), "2017-02-14T11:42:07");
+        let frames_log = data.get_sample_log(&"good_frames".to_string()).unwrap();
+        assert_eq!(frames_log.name(), "good_frames");
+        match frames_log {
+            SampleLog::I32(val_log) => {
+                assert_eq!(val_log.time, Array1::from_vec(vec![0., 10., 20.]));
+                assert_eq!(val_log.value, Array1::from_vec(vec![100i32, 200, 300]));
             }
-            _ => panic!("Expected SampleLog::Str for ZOOM inst_time"),
+            _ => panic!("Expected SampleLog::I32 for good_frames"),
         }
     }
 
