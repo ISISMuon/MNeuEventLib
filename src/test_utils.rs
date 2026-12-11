@@ -81,6 +81,31 @@ impl MockData {
         Ok(())
     }
 
+    /// Add a run log to the mock data object.
+    ///
+    /// Builds the `<name>/{time,value}` structure that NexusData expects for runlogs
+    /// (one less group than selog).
+    pub fn add_run_log<T>(&self, name: &str, time: Array1<f64>, value: Array1<T>) -> Result<()>
+    where
+        T: H5Type,
+    {
+        let raw_data = self.nxs_file.group("raw_data_1")?;
+        let run_logs = match raw_data.group("runlog") {
+            Ok(g) => g,
+            Err(_) => raw_data.create_group("runlog")?,
+        };
+        let log_group = run_logs.create_group(name)?;
+        log_group
+            .new_dataset_builder()
+            .with_data(&time)
+            .create("time")?;
+        log_group
+            .new_dataset_builder()
+            .with_data(&value)
+            .create("value")?;
+        Ok(())
+    }
+
     /// Turn the mock data object into a real NexusData object.
     pub fn create(&self, n_spec: usize, chunk_size: usize) -> Result<NexusData> {
         for field in FLOAT_EVENT_FIELDS {
@@ -98,6 +123,19 @@ impl MockData {
         let specs = self.event_data.dataset("event_id")?;
         let n_events = specs.size();
         let n_frames = self.event_data.dataset("period_number")?.size();
+        let raw_data = self.nxs_file.group("raw_data_1")?;
+        let sample_logs = raw_data.group("selog").ok();
+        let run_logs = raw_data.group("runlog").ok();
+        let mut sample_log_names = Vec::new();
+        for group in [&sample_logs, &run_logs].into_iter().flatten() {
+            if let Ok(names) = group.member_names() {
+                for name in names {
+                    if !sample_log_names.contains(&name) {
+                        sample_log_names.push(name);
+                    }
+                }
+            }
+        }
         Ok(NexusData {
             filename: "temp".to_string(),
             file: self.nxs_file.clone(),
@@ -111,8 +149,9 @@ impl MockData {
                 .dataset("period_number")
                 .and_then(|ds| ds.read_1d())
                 .unwrap_or_else(|_| Array1::zeros(1)),
-            sample_logs: self.sample_logs.clone(),
-            sample_log_names: self.sample_logs.member_names()?,
+            sample_logs,
+            run_logs,
+            sample_log_names,
             n_events,
             n_frames,
             n_spec,

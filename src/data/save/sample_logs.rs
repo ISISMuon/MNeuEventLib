@@ -127,12 +127,8 @@ mod tests {
 
     /// The run end of the first filter set's results.
     fn run_end(data: &BatchData) -> u64 {
-        let frame_start_times: Array1<u64> = data
-            .dataset
-            .as_ref()
-            .unwrap()
-            .read_frame_times()
-            .unwrap();
+        let frame_start_times: Array1<u64> =
+            data.dataset.as_ref().unwrap().read_frame_times().unwrap();
         data.results[0].run_end(&frame_start_times)
     }
 

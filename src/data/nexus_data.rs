@@ -25,7 +25,8 @@ pub struct NexusData {
     pub frames: Dataset,
     pub frame_times: Dataset,
     pub periods: Array1<u32>,
-    pub sample_logs: Group,
+    pub sample_logs: Option<Group>,
+    pub run_logs: Option<Group>,
     #[pyo3(get)]
     pub sample_log_names: Vec<String>,
     pub n_events: usize, // the total number of events
@@ -193,6 +194,16 @@ impl NexusData {
         load_data(path, n_spec, chunk_size)
     }
 
+    /// Find the HDF5 group containing `time` and `value` for a log name,
+    /// searching `selog/<log_name>/value_log` first, then `runlog/<log_name>`.
+    fn find_log_group(&self, log_name: &str) -> Option<Group> {
+        self.sample_logs
+            .as_ref()
+            .and_then(|g| g.group(log_name).ok())
+            .and_then(|g| g.group("value_log").ok())
+            .or_else(|| self.run_logs.as_ref().and_then(|g| g.group(log_name).ok()))
+    }
+
     /// Retrieve the data for a sample log.
     ///
     /// Parameters
@@ -205,14 +216,12 @@ impl NexusData {
     /// Result<SampleLog>
     ///     The retrieved sample log.
     pub fn get_sample_log(&self, log_name: &String) -> Result<SampleLog> {
-        let log = match self.sample_logs.group(log_name) {
-            Ok(group) => group,
-            Err(_) => return Err(Error::msg(format!("Sample log {log_name} not found!"))),
-        };
-        let log_data = log.group("value_log")?;
+        let log_data = self
+            .find_log_group(log_name)
+            .ok_or_else(|| Error::msg(format!("Sample log {log_name} not found!")))?;
 
         let time: Array1<f64> = log_data.dataset("time")?.read_1d()?;
-        let value: Dataset = log_data.dataset("value")?;
+        let value = log_data.dataset("value")?;
         SampleLog::new(log_name, time, value)
     }
 
@@ -410,8 +419,18 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         Err(_) => Array1::<u32>::zeros(frames.size()),
     };
 
-    let sample_logs = data.group("selog")?;
-    let sample_log_names = sample_logs.member_names()?;
+    let sample_logs = data.group("selog").ok();
+    let run_logs = data.group("runlog").ok();
+    let mut sample_log_names = Vec::new();
+    for group in [&sample_logs, &run_logs].into_iter().flatten() {
+        if let Ok(names) = group.member_names() {
+            for name in names {
+                if !sample_log_names.contains(&name) {
+                    sample_log_names.push(name);
+                }
+            }
+        }
+    }
 
     let n_events = specs.size();
     let n_frames = frames.size();
@@ -426,6 +445,7 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         frame_times,
         periods,
         sample_logs,
+        run_logs,
         sample_log_names,
         n_events,
         n_frames,
@@ -436,8 +456,6 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
     use super::*;
     use crate::test_utils::MockData;
     use hdf5::types::{VarLenAscii, VarLenUnicode};
@@ -466,12 +484,69 @@ mod tests {
         assert!(data.is_err())
     }
 
-    /// Test the sample log names are correctly loaded in.
+    /// Test the sample log names are correctly loaded in (from both selog and runlog).
     #[test]
     fn test_sample_log_names() {
         let (data, _guard) = test_data();
 
-        assert_eq!(data.sample_log_names, vec!("Temp".to_string()))
+        assert!(data.sample_log_names.contains(&"Temp".to_string()));
+        assert!(data.sample_log_names.contains(&"Sample_Temp".to_string()));
+    }
+
+    /// Test that a runlog can be loaded from mock data.
+    #[test]
+    fn test_load_mock_run_log() {
+        let mock = MockData::new().unwrap();
+        mock.add_run_log(
+            "pressure",
+            Array1::from_vec(vec![0., 10., 20.]),
+            Array1::from_vec(vec![1.5, 2.5, 3.5]),
+        )
+        .unwrap();
+        let data = mock.create(64, 1048576).unwrap();
+
+        assert!(data.sample_log_names.contains(&"pressure".to_string()));
+        let log = data.get_sample_log(&"pressure".to_string()).unwrap();
+        assert_eq!(log.name(), "pressure");
+        match log {
+            SampleLog::F64(val_log) => {
+                assert_eq!(val_log.time, Array1::from_vec(vec![0., 10., 20.]));
+                assert_eq!(val_log.value, Array1::from_vec(vec![1.5, 2.5, 3.5]));
+            }
+            _ => panic!("Expected SampleLog::F64"),
+        }
+    }
+
+    /// Test loading runlog metadata from ZOOM file when present.
+    #[test]
+    fn test_load_zoom_runlog() {
+        let path = Path::new("ZOOM00040384.nxs");
+        if !path.exists() {
+            return;
+        }
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let data = load_data(path, 64, 1048576).unwrap();
+        assert!(data.sample_log_names.contains(&"Sample_Temp".to_string()));
+        assert!(data.sample_log_names.contains(&"inst_time".to_string()));
+
+        let temp_log = data.get_sample_log(&"Sample_Temp".to_string()).unwrap();
+        assert_eq!(temp_log.name(), "Sample_Temp");
+        match temp_log {
+            SampleLog::F32(val_log) => {
+                assert_eq!(val_log.value.len(), 104);
+            }
+            _ => panic!("Expected SampleLog::F32 for ZOOM Sample_Temp"),
+        }
+
+        let time_log = data.get_sample_log(&"inst_time".to_string()).unwrap();
+        assert_eq!(time_log.name(), "inst_time");
+        match time_log {
+            SampleLog::Str(val_log) => {
+                assert_eq!(val_log.value.len(), 104);
+                assert_eq!(val_log.value[0].to_string(), "2017-02-14T11:42:07");
+            }
+            _ => panic!("Expected SampleLog::Str for ZOOM inst_time"),
+        }
     }
 
     /// Test that an existing sample log can be read successfully.
@@ -649,11 +724,31 @@ mod tests {
         let events = raw.create_group("detector_1_events").unwrap();
         let _logs = raw.create_group("selog").unwrap();
 
-        events.new_dataset_builder().with_data(&Array1::<u32>::zeros(10)).create("event_id").unwrap();
-        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(10)).create("event_time_offset").unwrap();
-        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(10)).create("pulse_height").unwrap();
-        events.new_dataset_builder().with_data(&Array1::<u64>::zeros(5)).create("event_index").unwrap();
-        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(5)).create("event_time_zero").unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(10))
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(10))
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(10))
+            .create("pulse_height")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u64>::zeros(5))
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(5))
+            .create("event_time_zero")
+            .unwrap();
 
         let loaded = load_data(temp.path(), 64, 1024).unwrap();
         assert_eq!(loaded.periods.len(), 5);
@@ -670,10 +765,26 @@ mod tests {
         let events = raw.create_group("detector_1_events").unwrap();
         let _logs = raw.create_group("selog").unwrap();
 
-        events.new_dataset_builder().with_data(&Array1::<u32>::zeros(7)).create("event_id").unwrap();
-        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(7)).create("event_time_offset").unwrap();
-        events.new_dataset_builder().with_data(&Array1::<u64>::zeros(3)).create("event_index").unwrap();
-        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(3)).create("event_time_zero").unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(7))
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(7))
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u64>::zeros(3))
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(3))
+            .create("event_time_zero")
+            .unwrap();
 
         let loaded = load_data(temp.path(), 64, 1024).unwrap();
         assert!(loaded.ampl.is_none());
@@ -691,13 +802,32 @@ mod tests {
         let _logs = raw.create_group("selog").unwrap();
 
         let times_sec = Array1::from_vec(vec![0.5f64, 1.25, 2.0]);
-        events.new_dataset_builder().with_data(&Array1::<u32>::zeros(3)).create("event_id").unwrap();
-        events.new_dataset_builder().with_data(&Array1::<f64>::zeros(3)).create("event_time_offset").unwrap();
-        events.new_dataset_builder().with_data(&Array1::<u64>::zeros(3)).create("event_index").unwrap();
-        events.new_dataset_builder().with_data(&times_sec).create("event_time_zero").unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(3))
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(3))
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u64>::zeros(3))
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&times_sec)
+            .create("event_time_zero")
+            .unwrap();
 
         let loaded = load_data(temp.path(), 64, 1024).unwrap();
         let frame_times = loaded.read_frame_times().unwrap();
-        assert_eq!(frame_times, Array1::from_vec(vec![500_000_000u64, 1_250_000_000, 2_000_000_000]));
+        assert_eq!(
+            frame_times,
+            Array1::from_vec(vec![500_000_000u64, 1_250_000_000, 2_000_000_000])
+        );
     }
 }

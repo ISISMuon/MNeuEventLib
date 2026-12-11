@@ -1019,12 +1019,30 @@ mod tests {
         let frames = Array1::<u64>::from_vec(vec![0, 2]);
         let frame_times_s = Array1::<f64>::from_vec(vec![0.1, 0.2]);
 
-        events.new_dataset_builder().with_data(&specs).create("event_id").unwrap();
-        events.new_dataset_builder().with_data(&times_us).create("event_time_offset").unwrap();
-        events.new_dataset_builder().with_data(&frames).create("event_index").unwrap();
-        events.new_dataset_builder().with_data(&frame_times_s).create("event_time_zero").unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&specs)
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&times_us)
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&frames)
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&frame_times_s)
+            .create("event_time_zero")
+            .unwrap();
 
-        let loaded = crate::data::NexusData::new(temp.path().to_str().unwrap().to_string(), 2, 1024).unwrap();
+        let loaded =
+            crate::data::NexusData::new(temp.path().to_str().unwrap().to_string(), 2, 1024)
+                .unwrap();
         let hist = Histogram::with_bins(0, 3000, 3);
         let filters = Filters::new();
         let res = hist.calculate(&loaded, &filters).unwrap();
