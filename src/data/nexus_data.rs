@@ -56,18 +56,6 @@ impl NexusData {
 
     // Python wrapper for get_sample_log, to avoid having to make SampleLog a pyclass
     /// Retrieve the data for a sample log.
-    ///
-    /// Parameters
-    /// ----------
-    /// log_name: str
-    ///     The name of the sample log to retrieve.
-    /// py: Python
-    ///     The Python interpreter token.
-    ///
-    /// Returns
-    /// -------
-    /// dict
-    ///     A dictionary containing the log's name, times, values, and unit.
     #[pyo3(name = "get_sample_log")]
     fn get_sample_log_py<'py>(
         &self,
@@ -174,21 +162,6 @@ impl NexusData {
         }
     }
 
-    /// Construct a new NexusData object by loading a NeXus file.
-    ///
-    /// Parameters
-    /// ----------
-    /// filename: String
-    ///     The path to the file.
-    /// n_spec: usize
-    ///     The number of detectors used.
-    /// chunk_size: usize
-    ///     The size of the chunks to read the data in.
-    ///
-    /// Returns
-    /// -------
-    /// Result<NexusData>
-    ///     A data object containing the relevant datasets.
     pub fn new(filename: String, n_spec: usize, chunk_size: usize) -> Result<Self> {
         let path = Path::new(&filename);
         load_data(path, n_spec, chunk_size)
@@ -196,6 +169,17 @@ impl NexusData {
 
     /// Find the HDF5 group containing `time` and `value` for a log name,
     /// searching `selog/<log_name>/value_log` first, then `runlog/<log_name>`.
+    ///
+    /// Parameters
+    /// ----------
+    /// log_name: String
+    ///     The name of the log (sample or run)
+    ///
+    /// Returns
+    /// -------
+    /// Option<Group>
+    ///     The group object containing the relevant datasets.
+
     fn find_log_group(&self, log_name: &str) -> Option<Group> {
         self.sample_logs
             .as_ref()
@@ -225,17 +209,6 @@ impl NexusData {
         SampleLog::new(log_name, time, value)
     }
 
-    /// Get the value logs associated with a list of sample log names.
-    ///
-    /// Parameters
-    /// ----------
-    /// log_names: HashSet<String>
-    ///     The set of sample log names to retrieve.
-    ///
-    /// Returns
-    /// -------
-    /// Result<HashMap<String, SampleLog>>
-    ///     A map of sample log names to their corresponding SampleLog objects.
     pub fn get_sample_logs(
         &self,
         log_names: HashSet<String>,
@@ -354,17 +327,6 @@ impl NexusData {
         Ok((results, max))
     }
 
-    /// Get the maximum value of a dataset.
-    ///
-    /// Parameters
-    /// ----------
-    /// dataset: &Dataset
-    ///     The dataset to find the maximum value in.
-    ///
-    /// Returns
-    /// -------
-    /// Result<f64>
-    ///     The maximum value found in the dataset.
     #[inline(always)]
     fn get_dataset_max(&self, dataset: &Dataset) -> Result<f64> {
         let n_data = dataset.size();
