@@ -179,7 +179,6 @@ impl NexusData {
     /// -------
     /// Option<Group>
     ///     The group object containing the relevant datasets.
-
     fn find_log_group(&self, log_name: &str) -> Option<Group> {
         self.sample_logs
             .as_ref()
