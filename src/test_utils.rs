@@ -9,6 +9,7 @@ use hdf5::{Dataset, File, Group, H5Type};
 use ndarray::Array1;
 use tempfile::NamedTempFile;
 
+use crate::consts::{DEFAULT_HIST_MAX_TIME, DEFAULT_HIST_MIN_TIME, DEFAULT_HIST_N_BINS};
 use crate::data::NexusData;
 
 const FLOAT_EVENT_FIELDS: [&str; 3] = ["event_time_offset", "pulse_height", "event_time_zero"];
@@ -106,6 +107,20 @@ impl MockData {
         Ok(())
     }
 
+    /// Add a detector `time_of_flight` dataset to the mock data object.
+    pub fn add_time_of_flight(&self, tof: Array1<f64>) -> Result<()> {
+        let raw_data = self.nxs_file.group("raw_data_1")?;
+        let detector = match raw_data.group("detector_1") {
+            Ok(group) => group,
+            Err(_) => raw_data.create_group("detector_1")?,
+        };
+        detector
+            .new_dataset_builder()
+            .with_data(&tof)
+            .create("time_of_flight")?;
+        Ok(())
+    }
+
     /// Turn the mock data object into a real NexusData object.
     pub fn create(&self, n_spec: usize, chunk_size: usize) -> Result<NexusData> {
         for field in FLOAT_EVENT_FIELDS {
@@ -136,6 +151,32 @@ impl MockData {
                 }
             }
         }
+        let (default_min_time, default_max_time, default_n_bins) = self
+            .nxs_file
+            .group("raw_data_1")
+            .ok()
+            .and_then(|raw| raw.group("detector_1").ok())
+            .and_then(|det| det.dataset("time_of_flight").ok())
+            .and_then(|dataset| dataset.read_1d::<f64>().ok())
+            .filter(|tof| tof.len() >= 2)
+            .and_then(|tof| {
+                let n_bins = tof.len() - 1;
+                let min_us = tof[0];
+                let max_us = tof[n_bins];
+                if min_us.is_finite() && max_us.is_finite() && min_us >= 0.0 && max_us > min_us {
+                    let min_time = (min_us * 1000.0).round() as u32;
+                    let max_time = (max_us * 1000.0).round() as u32;
+                    Some((min_time, max_time, n_bins))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((
+                DEFAULT_HIST_MIN_TIME,
+                DEFAULT_HIST_MAX_TIME,
+                DEFAULT_HIST_N_BINS,
+            ));
+
         Ok(NexusData {
             filename: "temp".to_string(),
             file: self.nxs_file.clone(),
@@ -156,6 +197,9 @@ impl MockData {
             n_frames,
             n_spec,
             chunk_size,
+            default_min_time,
+            default_max_time,
+            default_n_bins,
         })
     }
 }

@@ -11,7 +11,9 @@ use pyo3::prelude::{pyclass, pymethods, Bound, PyDictMethods, Python};
 use pyo3::types::PyDict;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
+use crate::consts::{DEFAULT_HIST_MIN_TIME, DEFAULT_HIST_MAX_TIME, DEFAULT_HIST_N_BINS};
 use crate::data::SampleLog;
+use crate::stats::Histogram;
 
 /// Class for storing a Nexus event file.
 #[pyclass(from_py_object)]
@@ -33,6 +35,12 @@ pub struct NexusData {
     pub n_frames: usize,
     pub n_spec: usize,     // the number of detectors
     pub chunk_size: usize, // the size of the data chunks
+    #[pyo3(get)]
+    pub default_min_time: u32,
+    #[pyo3(get)]
+    pub default_max_time: u32,
+    #[pyo3(get)]
+    pub default_n_bins: usize,
 }
 
 #[pymethods]
@@ -165,6 +173,20 @@ impl NexusData {
     pub fn new(filename: String, n_spec: usize, chunk_size: usize) -> Result<Self> {
         let path = Path::new(&filename);
         load_data(path, n_spec, chunk_size)
+    }
+
+    /// Construct a default Histogram configured with this dataset's default binning.
+    ///
+    /// Returns
+    /// -------
+    /// Histogram
+    ///    A histogram with default binning
+    pub fn default_histogram(&self) -> Histogram {
+        Histogram::with_bins(
+            self.default_min_time,
+            self.default_max_time,
+            self.default_n_bins,
+        )
     }
 
     /// Find the HDF5 group containing `time` and `value` for a log name,
@@ -395,6 +417,30 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         }
     }
 
+    let (default_min_time, default_max_time, default_n_bins) = data
+        .group("detector_1")
+        .ok()
+        .and_then(|det| det.dataset("time_of_flight").ok())
+        .and_then(|dataset| dataset.read_1d::<f64>().ok())
+        .filter(|tof| tof.len() >= 2)
+        .and_then(|tof| {
+            let n_bins = tof.len() - 1;
+            let min_us = tof[0];
+            let max_us = tof[n_bins];
+            if min_us.is_finite() && max_us.is_finite() && min_us >= 0.0 && max_us > min_us {
+                let min_time = (min_us * 1000.0).round() as u32;
+                let max_time = (max_us * 1000.0).round() as u32;
+                Some((min_time, max_time, n_bins))
+            } else {
+                None
+            }
+        })
+        .unwrap_or((
+            DEFAULT_HIST_MIN_TIME,
+            DEFAULT_HIST_MAX_TIME,
+            DEFAULT_HIST_N_BINS,
+        ));
+
     let n_events = specs.size();
     let n_frames = frames.size();
 
@@ -414,6 +460,9 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         n_frames,
         n_spec,
         chunk_size,
+        default_min_time,
+        default_max_time,
+        default_n_bins,
     })
 }
 
@@ -768,6 +817,57 @@ mod tests {
         let loaded = load_data(temp.path(), 64, 1024).unwrap();
         assert!(loaded.ampl.is_none());
         assert_eq!(loaded.n_events, 7);
+        assert_eq!(loaded.default_min_time, DEFAULT_HIST_MIN_TIME);
+        assert_eq!(loaded.default_max_time, DEFAULT_HIST_MAX_TIME);
+        assert_eq!(loaded.default_n_bins, DEFAULT_HIST_N_BINS);
+    }
+
+    /// Test loading file with time_of_flight extracts default histogram settings.
+    #[test]
+    fn test_load_data_with_time_of_flight() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+        let det = raw.create_group("detector_1").unwrap();
+
+        let tof_edges = Array1::linspace(4000.0, 99000.0, 501);
+        det.new_dataset_builder()
+            .with_data(&tof_edges)
+            .create("time_of_flight")
+            .unwrap();
+
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(4))
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(4))
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u64>::zeros(2))
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(2))
+            .create("event_time_zero")
+            .unwrap();
+
+        let loaded = load_data(temp.path(), 64, 1024).unwrap();
+        assert_eq!(loaded.default_min_time, 4_000_000);
+        assert_eq!(loaded.default_max_time, 99_000_000);
+        assert_eq!(loaded.default_n_bins, 500);
+
+        let hist = loaded.default_histogram();
+        assert_eq!(hist.min_time, 4_000_000);
+        assert_eq!(hist.max_time, 99_000_000);
+        assert_eq!(hist.n_bins, 500);
     }
 
     /// Test read_frame_times converts float seconds to integer nanoseconds.
