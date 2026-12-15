@@ -195,13 +195,15 @@ class TestLoadFilters:
     def test_loading_all_restores_the_labels(self, make_batch, filter_file):
         """Test that loading 'all' restores every saved label."""
         saved = make_batch(3)
+        saved.set_label(0, "first")
         saved.set_label(1, "second")
+        saved.set_label(2, "third")
         saved.save_filters("all", filter_file)
 
         batch = make_batch(1)
         batch.load_filters("all", filter_file)
 
-        assert batch.labels == [None, "second", None]
+        assert batch.labels == ["first", "second", "third"]
 
     def test_save_and_load_by_label(self, make_batch, mock, filter_file):
         """Test that saving and loading both take a label in place of an index."""

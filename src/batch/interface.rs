@@ -932,7 +932,22 @@ impl BatchData {
     ///     The filename for the saved file.
     pub fn load_filters(&mut self, index: FilterIndex, filename: String) -> Result<()> {
         if matches!(index, FilterIndex::All) {
-            let filter_data = MultiSave::load(filename)?;
+            let load_result = MultiSave::load(filename.clone());
+            let filter_data: MultiSave;
+
+            // handle error e.g. wrong type of filter file
+            match load_result {
+                Ok(data) => filter_data = data,
+                Err(err) => {
+                    // check user hasn't tried to load a single filter set as All
+                    if FilterSave::load(filename.clone()).is_ok() {
+                        return Err(Error::msg(format!("Failed to load: {filename} appears to be save data for a single subrun.")));
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+
             self.filters = filter_data.filters;
             self.results = filter_data
                 .hist_settings
@@ -946,7 +961,22 @@ impl BatchData {
         } else {
             // this loop will always only have one iteration (as it is not All)
             for i in self.resolve_indices(&index)? {
-                let filter_data = FilterSave::load(filename.clone())?;
+                let load_result = FilterSave::load(filename.clone());
+                let filter_data: FilterSave;
+
+                // handle error e.g. wrong type of filter file
+                match load_result {
+                    Ok(data) => filter_data = data,
+                    Err(err) => {
+                        // check user hasn't tried to load a single filter set as All
+                        if MultiSave::load(filename.clone()).is_ok() {
+                            return Err(Error::msg(format!("Failed to load: {filename} appears to be save data for multiple subruns.")));
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+
                 self.filters[i] = filter_data.filters;
                 self.results[i] = filter_data.hist_settings.into();
                 self.labels[i] = filter_data.label;
