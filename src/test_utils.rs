@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 
+use hdf5::types::{VarLenAscii, VarLenUnicode};
 use hdf5::{Dataset, File, Group, H5Type};
 use ndarray::Array1;
 use tempfile::NamedTempFile;
@@ -109,15 +110,27 @@ impl MockData {
 
     /// Add a detector `time_of_flight` dataset to the mock data object.
     pub fn add_time_of_flight(&self, tof: Array1<f64>) -> Result<()> {
+        self.add_time_of_flight_with_unit(tof, "microseconds")
+    }
+
+    /// Add a detector `time_of_flight` dataset with explicit unit to the mock data object.
+    pub fn add_time_of_flight_with_unit(&self, tof: Array1<f64>, unit: &str) -> Result<()> {
         let raw_data = self.nxs_file.group("raw_data_1")?;
         let detector = match raw_data.group("detector_1") {
             Ok(group) => group,
             Err(_) => raw_data.create_group("detector_1")?,
         };
-        detector
+        let dataset = detector
             .new_dataset_builder()
             .with_data(&tof)
             .create("time_of_flight")?;
+        use std::str::FromStr;
+        let unit_val = VarLenUnicode::from_str(unit)?;
+        let attr = dataset
+            .new_attr_builder()
+            .with_data(&unit_val)
+            .create("units")?;
+        drop(attr);
         Ok(())
     }
 
@@ -157,19 +170,49 @@ impl MockData {
             .ok()
             .and_then(|raw| raw.group("detector_1").ok())
             .and_then(|det| det.dataset("time_of_flight").ok())
-            .and_then(|dataset| dataset.read_1d::<f64>().ok())
-            .filter(|tof| tof.len() >= 2)
-            .and_then(|tof| {
-                let n_bins = tof.len() - 1;
-                let min_us = tof[0];
-                let max_us = tof[n_bins];
-                if min_us.is_finite() && max_us.is_finite() && min_us >= 0.0 && max_us > min_us {
-                    let min_time = (min_us * 1000.0).round() as u32;
-                    let max_time = (max_us * 1000.0).round() as u32;
-                    Some((min_time, max_time, n_bins))
-                } else {
-                    None
+            .and_then(|dataset| {
+                let tof = dataset.read_1d::<f64>().ok()?;
+                if tof.len() < 2 {
+                    return None;
                 }
+                let n_bins = tof.len() - 1;
+                let min_val = tof[0];
+                let max_val = tof[n_bins];
+                if !min_val.is_finite()
+                    || !max_val.is_finite()
+                    || min_val < 0.0
+                    || max_val <= min_val
+                {
+                    return None;
+                }
+
+                let unit = dataset
+                    .attr("units")
+                    .or_else(|_| dataset.attr("unit"))
+                    .ok()
+                    .and_then(|attr| {
+                        attr.read_scalar::<VarLenUnicode>()
+                            .map(|u| u.to_string())
+                            .or_else(|_| attr.read_scalar::<VarLenAscii>().map(|u| u.to_string()))
+                            .ok()
+                    });
+
+                let scale_to_ns = match unit {
+                    Some(u) => {
+                        let trimmed = u.trim().to_lowercase();
+                        match trimmed.as_str() {
+                            "ns" | "nanoseconds" | "nanosecond" => 1.0,
+                            "s" | "seconds" | "second" => 1e9,
+                            "us" | "µs" | "usec" | "microseconds" | "microsecond" | "" => 1000.0,
+                            _ => return None,
+                        }
+                    }
+                    None => 1000.0,
+                };
+
+                let min_time = (min_val * scale_to_ns).round() as u32;
+                let max_time = (max_val * scale_to_ns).round() as u32;
+                Some((min_time, max_time, n_bins))
             })
             .unwrap_or((
                 DEFAULT_HIST_MIN_TIME,

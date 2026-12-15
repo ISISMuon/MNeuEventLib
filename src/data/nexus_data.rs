@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Error, Result};
-use hdf5::types::TypeDescriptor;
+use hdf5::types::{TypeDescriptor, VarLenAscii, VarLenUnicode};
 use hdf5::{Dataset, File, Group};
 use ndarray::{s, Array1};
 use numpy::{PyArray1, ToPyArray};
@@ -11,7 +11,7 @@ use pyo3::prelude::{pyclass, pymethods, Bound, PyDictMethods, Python};
 use pyo3::types::PyDict;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
-use crate::consts::{DEFAULT_HIST_MIN_TIME, DEFAULT_HIST_MAX_TIME, DEFAULT_HIST_N_BINS};
+use crate::consts::{DEFAULT_HIST_MAX_TIME, DEFAULT_HIST_MIN_TIME, DEFAULT_HIST_N_BINS};
 use crate::data::SampleLog;
 use crate::stats::Histogram;
 
@@ -370,6 +370,30 @@ impl NexusData {
     }
 }
 
+/// Read the `units` attribute of a dataset, if present.
+///
+/// Parameters
+/// ----------
+/// dataset: &Dataset
+///     The  dataset for the histogram bins.
+///
+/// Returns
+/// -------
+/// Option<String>
+///     An optional sting of the units used for the bins.
+fn read_units(dataset: &Dataset) -> Option<String> {
+    dataset
+        .attr("units")
+        .or_else(|_| dataset.attr("unit"))
+        .ok()
+        .and_then(|attr| {
+            attr.read_scalar::<VarLenUnicode>()
+                .map(|u| u.to_string())
+                .or_else(|_| attr.read_scalar::<VarLenAscii>().map(|u| u.to_string()))
+                .ok()
+        })
+}
+
 /// Load the data in a Nexus event data file into a NexusDataobject.
 ///
 /// Parameters
@@ -421,19 +445,35 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         .group("detector_1")
         .ok()
         .and_then(|det| det.dataset("time_of_flight").ok())
-        .and_then(|dataset| dataset.read_1d::<f64>().ok())
-        .filter(|tof| tof.len() >= 2)
-        .and_then(|tof| {
-            let n_bins = tof.len() - 1;
-            let min_us = tof[0];
-            let max_us = tof[n_bins];
-            if min_us.is_finite() && max_us.is_finite() && min_us >= 0.0 && max_us > min_us {
-                let min_time = (min_us * 1000.0).round() as u32;
-                let max_time = (max_us * 1000.0).round() as u32;
-                Some((min_time, max_time, n_bins))
-            } else {
-                None
+        .and_then(|dataset| {
+            let tof = dataset.read_1d::<f64>().ok()?;
+            if tof.len() < 2 {
+                return None;
             }
+            let n_bins = tof.len() - 1;
+            let min_val = tof[0];
+            let max_val = tof[n_bins];
+            if !min_val.is_finite() || !max_val.is_finite() || min_val < 0.0 || max_val <= min_val {
+                return None;
+            }
+
+            // Check that the data is in microseconds and not ns
+            let scale_to_ns = match read_units(&dataset) {
+                Some(unit) => {
+                    let u = unit.trim().to_lowercase();
+                    match u.as_str() {
+                        "ns" | "nanoseconds" | "nanosecond" => 1.0,
+                        "s" | "seconds" | "second" => 1e9,
+                        "us" | "µs" | "usec" | "microseconds" | "microsecond" | "" => 1000.0,
+                        _ => return None,
+                    }
+                }
+                None => 1000.0,
+            };
+
+            let min_time = (min_val * scale_to_ns).round() as u32;
+            let max_time = (max_val * scale_to_ns).round() as u32;
+            Some((min_time, max_time, n_bins))
         })
         .unwrap_or((
             DEFAULT_HIST_MIN_TIME,
@@ -868,6 +908,156 @@ mod tests {
         assert_eq!(hist.min_time, 4_000_000);
         assert_eq!(hist.max_time, 99_000_000);
         assert_eq!(hist.n_bins, 500);
+    }
+
+    /// Test loading file with time_of_flight with explicit units.
+    #[test]
+    fn test_load_data_with_time_of_flight_units() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+
+        // 1. With explicit "microseconds"
+        {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let file = File::create(temp.path()).unwrap();
+            let raw = file.create_group("raw_data_1").unwrap();
+            let events = raw.create_group("detector_1_events").unwrap();
+            let det = raw.create_group("detector_1").unwrap();
+
+            let tof_edges = Array1::linspace(10.0, 50.0, 5); // 4 bins, 10 to 50 us
+            let dataset = det
+                .new_dataset_builder()
+                .with_data(&tof_edges)
+                .create("time_of_flight")
+                .unwrap();
+            let unit = VarLenUnicode::from_str("microseconds").unwrap();
+            dataset
+                .new_attr_builder()
+                .with_data(&unit)
+                .create("units")
+                .unwrap();
+
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u32>::zeros(1))
+                .create("event_id")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_offset")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u64>::zeros(1))
+                .create("event_index")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_zero")
+                .unwrap();
+
+            let loaded = load_data(temp.path(), 64, 1024).unwrap();
+            assert_eq!(loaded.default_min_time, 10_000);
+            assert_eq!(loaded.default_max_time, 50_000);
+            assert_eq!(loaded.default_n_bins, 4);
+        }
+
+        // 2. With explicit "nanoseconds" (no 1000x scaling)
+        {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let file = File::create(temp.path()).unwrap();
+            let raw = file.create_group("raw_data_1").unwrap();
+            let events = raw.create_group("detector_1_events").unwrap();
+            let det = raw.create_group("detector_1").unwrap();
+
+            let tof_edges = Array1::linspace(10000.0, 50000.0, 5); // 4 bins, 10000 to 50000 ns
+            let dataset = det
+                .new_dataset_builder()
+                .with_data(&tof_edges)
+                .create("time_of_flight")
+                .unwrap();
+            let unit = VarLenUnicode::from_str("nanoseconds").unwrap();
+            dataset
+                .new_attr_builder()
+                .with_data(&unit)
+                .create("units")
+                .unwrap();
+
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u32>::zeros(1))
+                .create("event_id")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_offset")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u64>::zeros(1))
+                .create("event_index")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_zero")
+                .unwrap();
+
+            let loaded = load_data(temp.path(), 64, 1024).unwrap();
+            assert_eq!(loaded.default_min_time, 10_000);
+            assert_eq!(loaded.default_max_time, 50_000);
+            assert_eq!(loaded.default_n_bins, 4);
+        }
+
+        // 3. With invalid/unsupported unit (falls back to defaults)
+        {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let file = File::create(temp.path()).unwrap();
+            let raw = file.create_group("raw_data_1").unwrap();
+            let events = raw.create_group("detector_1_events").unwrap();
+            let det = raw.create_group("detector_1").unwrap();
+
+            let tof_edges = Array1::linspace(10.0, 50.0, 5);
+            let dataset = det
+                .new_dataset_builder()
+                .with_data(&tof_edges)
+                .create("time_of_flight")
+                .unwrap();
+            let unit = VarLenUnicode::from_str("kelvin").unwrap();
+            dataset
+                .new_attr_builder()
+                .with_data(&unit)
+                .create("units")
+                .unwrap();
+
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u32>::zeros(1))
+                .create("event_id")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_offset")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u64>::zeros(1))
+                .create("event_index")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_zero")
+                .unwrap();
+
+            let loaded = load_data(temp.path(), 64, 1024).unwrap();
+            assert_eq!(loaded.default_min_time, DEFAULT_HIST_MIN_TIME);
+            assert_eq!(loaded.default_max_time, DEFAULT_HIST_MAX_TIME);
+            assert_eq!(loaded.default_n_bins, DEFAULT_HIST_N_BINS);
+        }
     }
 
     /// Test read_frame_times converts float seconds to integer nanoseconds.
