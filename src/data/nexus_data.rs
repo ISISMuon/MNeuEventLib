@@ -482,7 +482,7 @@ mod tests {
         }
     }
 
-    /// Test loading runlog metadata with different data types without requiring external files.
+    /// Test loading runlog metadata.
     #[test]
     fn test_load_runlog_metadata() {
         let mock = MockData::new().unwrap();
