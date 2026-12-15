@@ -37,7 +37,7 @@ pub struct NexusData {
 
 #[pymethods]
 impl NexusData {
-    /// Retrieve the frame start times. Used for testing.
+    /// Retrieve the frame start times.
     ///
     /// Parameters
     /// ----------
@@ -178,7 +178,7 @@ impl NexusData {
     /// Returns
     /// -------
     /// Option<Group>
-    ///     The group object containing the relevant datasets.
+    ///     The group object containing the relevant datasets, or None if the dataset is not found.
     fn find_log_group(&self, log_name: &str) -> Option<Group> {
         self.sample_logs
             .as_ref()
