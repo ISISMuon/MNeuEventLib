@@ -251,8 +251,8 @@ impl NexusData {
                 )));
             }
         }
-        let ampl_ds = match &self.ampl {
-            Some(ds) => ds,
+        let ampl_dataset = match &self.ampl {
+            Some(dataset) => dataset,
             None => {
                 return Err(Error::msg(
                     "Dataset does not contain amplitude data (pulse_height).",
@@ -262,13 +262,13 @@ impl NexusData {
         let max = match max_height {
             Some(height) if height.is_finite() => height,
             Some(_) => return Err(Error::msg("max_height must be finite.")),
-            None => self.get_dataset_max(ampl_ds)?,
+            None => self.get_dataset_max(ampl_dataset)?,
         };
         if n_bins == 0 {
             return Err(Error::msg("n_bins must be greater than 0."));
         }
         let width = max / n_bins as f64;
-        let n_ampl = ampl_ds.size();
+        let n_ampl = ampl_dataset.size();
 
         // parallel iterate over chunks
         let results = Array1::from_iter(
@@ -280,7 +280,7 @@ impl NexusData {
                 .map(|start| -> (Array1<f64>, Option<Array1<u32>>) {
                     let end = min(start + self.chunk_size, n_ampl);
                     let array_slice = s![start..end];
-                    let chunk = ampl_ds
+                    let chunk = ampl_dataset
                         .read_slice_1d(array_slice)
                         .expect("Failed to read amplitude data.");
                     let specs = detector.map(|_| {
@@ -376,13 +376,15 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
     let frames = events.dataset("event_index")?;
     let frame_times = events.dataset("event_time_zero")?;
     let periods = match events.dataset("period_number") {
-        Ok(ds) => ds.read_1d()?,
+        Ok(dataset) => dataset.read_1d()?,
         Err(_) => Array1::<u32>::zeros(frames.size()),
     };
 
     let sample_logs = data.group("selog").ok();
     let run_logs = data.group("runlog").ok();
     let mut sample_log_names = Vec::new();
+    // Collect all of the sample and run logs.
+    // Sometimes muon sample logs are empty due to a bug in event formation.
     for group in [&sample_logs, &run_logs].into_iter().flatten() {
         if let Ok(names) = group.member_names() {
             for name in names {

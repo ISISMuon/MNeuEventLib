@@ -41,15 +41,6 @@ impl Accumulator {
             n: 0,
         }
     }
-
-    #[allow(dead_code)]
-    /// Merge counts from another accumulator into this one.
-    fn merge(&mut self, other: &Accumulator) {
-        if other.n > 0 {
-            self.hist += &other.hist;
-            self.n += other.n;
-        }
-    }
 }
 
 impl Default for Histogram {
