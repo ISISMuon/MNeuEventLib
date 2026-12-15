@@ -11,6 +11,7 @@ use crate::data::save::sample_logs::get_all_sample_logs;
 use crate::data::save::utils::*;
 use crate::data::save::{Instrument, Periods};
 use crate::data::{NexusData, SampleLog};
+use crate::filters::save::{FilterSave, HistogramSettings};
 use crate::filters::Filters;
 use crate::stats::Histogram;
 
@@ -56,12 +57,17 @@ pub struct WiMDAFile {
     title: CopyData,
     /// Information about the user performing the experiment.
     user_1: CopyData,
-    /// Information about the filters used by MNeuEventLib.
-    filters: String,
+    /// The filters, binning and label used by MNeuEventLib.
+    filters: FilterSave,
 }
 
 impl WiMDAFile {
-    pub fn new(dataset: &NexusData, filters: &Filters, results: &Histogram) -> Result<WiMDAFile> {
+    pub fn new(
+        dataset: &NexusData,
+        filters: &Filters,
+        results: &Histogram,
+        label: Option<String>,
+    ) -> Result<WiMDAFile> {
         let unfiltered_frames = dataset.periods.size() as u32;
         // raw frames is all frames that have not been filtered,
         // good frames is all frames that have not been filtered or vetoed
@@ -81,8 +87,6 @@ impl WiMDAFile {
 
         let frame_start_times: Array1<u64> = dataset.frame_times.read_1d()?;
         let selog = get_all_sample_logs(dataset, filters, results.run_end(&frame_start_times))?;
-
-        let filter_string = serde_json::to_string_pretty(filters)?;
 
         Ok(WiMDAFile {
             IDF_version: (),
@@ -105,7 +109,14 @@ impl WiMDAFile {
             start_time,
             title: (),
             user_1: (),
-            filters: filter_string,
+            filters: FilterSave {
+                filters: filters.clone(),
+                hist_settings: HistogramSettings::new(results),
+                label,
+                // extras are for the caller of `save_filters`; a histogram
+                // file has nothing of its own to put here
+                extras: serde_json::Value::Null,
+            },
         })
     }
 }
@@ -248,9 +259,10 @@ impl Save for WiMDAFile {
             }
         };
 
-        // add the filters JSON as a string
+        // add the filter save data as a JSON string
         unsafe {
-            let filters_unicode = VarLenUnicode::from_str_unchecked(self.filters.clone());
+            let filters_unicode =
+                VarLenUnicode::from_str_unchecked(serde_json::to_string_pretty(&self.filters)?);
 
             // Create scalar dataset rather than length-1 vector
             // so that it is actually readable in hdf5 viewers
@@ -286,7 +298,7 @@ mod tests {
     fn test_wimda_file_new_selog_length() {
         let data = calculated_data();
         let dataset = &data.dataset.unwrap();
-        let wimda = WiMDAFile::new(dataset, &data.filters[0], &data.results[0]).unwrap();
+        let wimda = WiMDAFile::new(dataset, &data.filters[0], &data.results[0], None).unwrap();
 
         assert_eq!(wimda.selog.len(), dataset.sample_log_names.len());
     }
@@ -298,7 +310,7 @@ mod tests {
         let _guard = crate::test_utils::lock_hdf5_test();
         let data = calculated_data();
         let dataset = &data.dataset.unwrap();
-        let wimda = WiMDAFile::new(dataset, &data.filters[0], &data.results[0]).unwrap();
+        let wimda = WiMDAFile::new(dataset, &data.filters[0], &data.results[0], None).unwrap();
 
         let mut tmp_path = temp_dir();
         tmp_path.push("wimda_test_structure.nxs");
@@ -336,7 +348,7 @@ mod tests {
         let _guard = crate::test_utils::lock_hdf5_test();
         let data = calculated_data();
         let dataset = &data.dataset.unwrap();
-        let wimda = WiMDAFile::new(dataset, &data.filters[0], &data.results[0]).unwrap();
+        let wimda = WiMDAFile::new(dataset, &data.filters[0], &data.results[0], None).unwrap();
 
         let mut tmp_path = temp_dir();
         tmp_path.push("wimda_test_sample_name.nxs");
@@ -364,7 +376,7 @@ mod tests {
         let _guard = crate::test_utils::lock_hdf5_test();
         let data = calculated_data();
         let dataset = &data.dataset.unwrap();
-        let wimda = WiMDAFile::new(dataset, &data.filters[0], &data.results[0]).unwrap();
+        let wimda = WiMDAFile::new(dataset, &data.filters[0], &data.results[0], None).unwrap();
 
         let mut tmp_path = temp_dir();
         tmp_path.push("wimda_test_user_1.nxs");
@@ -385,17 +397,24 @@ mod tests {
         assert_eq!(affiliation.as_str(), "RAL");
     }
 
-    /// Saving should write the filters as a scalar JSON string which
-    /// deserialises back to the filters used for the result.
+    /// Saving should write the filter save data as a scalar JSON string
+    /// which deserialises back to the filters, binning and label used for
+    /// the result.
     #[test]
-    fn test_wimda_save_writes_filters_json() {
+    fn test_wimda_save_writes_filter_save_json() {
         let _guard = crate::test_utils::lock_hdf5_test();
         let mut data = calculated_data();
         data.filters[0]
             .add_time_filter("f1".to_string(), 1.0, 2.0)
             .unwrap();
         let dataset = &data.dataset.unwrap();
-        let wimda = WiMDAFile::new(dataset, &data.filters[0], &data.results[0]).unwrap();
+        let wimda = WiMDAFile::new(
+            dataset,
+            &data.filters[0],
+            &data.results[0],
+            Some("my_favourite".to_string()),
+        )
+        .unwrap();
 
         let mut tmp_path = temp_dir();
         tmp_path.push("wimda_test_filters.nxs");
@@ -409,8 +428,12 @@ mod tests {
         assert!(filters_ds.is_scalar());
 
         let filters_json: VarLenUnicode = filters_ds.read_scalar().unwrap();
-        let filters: Filters = serde_json::from_str(filters_json.as_str()).unwrap();
-        assert_eq!(filters, data.filters[0]);
+        let saved: FilterSave = serde_json::from_str(filters_json.as_str()).unwrap();
+        assert_eq!(saved.filters, data.filters[0]);
+        assert_eq!(saved.hist_settings.min_time, data.results[0].min_time);
+        assert_eq!(saved.hist_settings.max_time, data.results[0].max_time);
+        assert_eq!(saved.hist_settings.n_bins, data.results[0].n_bins);
+        assert_eq!(saved.label, Some("my_favourite".to_string()));
     }
 
     /// Saving a `Vec` of `WiMDAFile`s should write each one to its own
@@ -427,7 +450,7 @@ mod tests {
         data.calculate().unwrap();
         let dataset = data.dataset.as_ref().unwrap();
         let wimda_files: Vec<WiMDAFile> = (0..3)
-            .map(|i| WiMDAFile::new(dataset, &data.filters[i], &data.results[i]).unwrap())
+            .map(|i| WiMDAFile::new(dataset, &data.filters[i], &data.results[i], None).unwrap())
             .collect();
 
         let mut tmp_path = temp_dir();
@@ -453,8 +476,8 @@ mod tests {
 
             let filters_json: VarLenUnicode =
                 hist_data.dataset("filters").unwrap().read_scalar().unwrap();
-            let filters: Filters = serde_json::from_str(filters_json.as_str()).unwrap();
-            assert_eq!(filters, data.filters[i]);
+            let saved: FilterSave = serde_json::from_str(filters_json.as_str()).unwrap();
+            assert_eq!(saved.filters, data.filters[i]);
         }
     }
 }
