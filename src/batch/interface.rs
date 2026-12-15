@@ -960,6 +960,7 @@ impl BatchData {
             self.data_changed = vec![true; self.filters.len()];
         } else {
             // this loop will always only have one iteration (as it is not All)
+            // but we loop because `resolve_indices` returns an iterator
             for i in self.resolve_indices(&index)? {
                 let load_result = FilterSave::load(filename.clone());
                 let filter_data: FilterSave;
