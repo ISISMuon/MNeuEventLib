@@ -76,6 +76,11 @@ pub fn time_range(name: String, start: f64, end: f64, step: f64) -> Result<Batch
 ///     The centre of each subrun's time filter.
 /// error: float
 ///     The half-width of every subrun's time filter.
+///
+/// Returns
+/// -------
+/// Result<BatchData>
+///     The BatchData object with no dataset and the requested filters.
 #[pyfunction]
 pub fn time_points(name: String, points: Vec<f64>, error: f64) -> Result<BatchData> {
     let mut data = BatchData::empty(points.len());
@@ -98,6 +103,11 @@ pub fn time_points(name: String, points: Vec<f64>, error: f64) -> Result<BatchDa
 ///     The lower bound of the first filter set's log filter.
 /// end: float
 ///     The upper bound of the last filter set's log filter.
+///
+/// Returns
+/// -------
+/// Result<BatchData>
+///     The BatchData object with no dataset and the requested filters.
 #[pyfunction]
 pub fn slog_linspace(
     name: String,
@@ -349,6 +359,22 @@ mod tests {
         );
     }
 
+    /// as above, but with error larger than distance between points
+    #[test]
+    fn test_time_points_overlap() {
+        let data = time_points("f".to_string(), vec![2., 3., 4.], 1.5).unwrap();
+
+        assert_eq!(data.__len__(), 3);
+        assert_close_ns(
+            time_bounds(&data),
+            vec![
+                (0.5f64.to_ns(), 3.5f64.to_ns()),
+                (1.5f64.to_ns(), 4.5f64.to_ns()),
+                (2.5f64.to_ns(), 5.5f64.to_ns()),
+            ],
+        );
+    }
+
     /// slog_points should give one filter set per point, each holding one
     /// log filter spanning the point plus or minus the error.
     #[test]
@@ -360,6 +386,19 @@ mod tests {
         assert_close(
             log_bounds(&data, "lf"),
             vec![(1.9, 2.1), (2.9, 3.1), (3.9, 4.1)],
+        );
+    }
+
+    /// as above, but with error larger than distance between points
+    #[test]
+    fn test_slog_points_overlap() {
+        let data =
+            slog_points("lf".to_string(), "temp".to_string(), vec![2., 3., 4.], 1.5).unwrap();
+
+        assert_eq!(data.__len__(), 3);
+        assert_close(
+            log_bounds(&data, "lf"),
+            vec![(0.5, 3.5), (1.5, 4.5), (2.5, 5.5)],
         );
     }
 
