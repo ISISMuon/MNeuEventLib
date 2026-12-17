@@ -1,0 +1,81 @@
+name: Docs
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build the docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+
+      # nbsphinx shells out to pandoc to convert the notebooks' markdown cells.
+      - name: Install pandoc
+        run: sudo apt-get update && sudo apt-get install -y pandoc
+
+      # The notebooks are stored without outputs, so nbsphinx executes them
+      # during the build: the extension module has to be importable.
+      - name: Install MNeuEventLib and the docs dependencies
+        run: pip install '.[docs]'
+
+      # Mirrors the pre_build job in .readthedocs.yaml: api.rst redirects into
+      # this tree. Rustdoc warnings are not fatal here; Sphinx's are.
+      - name: Build the Rust API reference
+        run: cargo doc --document-private-items --no-deps --target-dir "./docs/source/_static/api/"
+
+      - name: Build the HTML, warnings as errors
+        run: sphinx-build -W -b html docs/source docs/build/html
+
+  readthedocs:
+    name: Trigger Read the Docs build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # Read the Docs' own GitHub integration is not firing on pushes to main,
+      # so ask it over the API instead. 'latest' is the version that tracks the
+      # default branch; tags are handled by RTD's 'stable' version.
+      - name: Build 'latest' on Read the Docs
+        env:
+          RTD_TOKEN: ${{ secrets.READTHEDOCS_TOKEN }}
+        run: |
+          set -euo pipefail
+          api=https://app.readthedocs.org/api/v3/projects/mneueventlib
+          auth="Authorization: Token $RTD_TOKEN"
+
+          id=$(curl --fail-with-body -sS -X POST -H "$auth" "$api/versions/latest/builds/" | jq -r '.build.id')
+          url="https://app.readthedocs.org/projects/mneueventlib/builds/$id/"
+          echo "Triggered build $id: $url"
+
+          # A full build (Rust toolchain, cargo doc, notebook execution) runs
+          # around five minutes. RTD allows 120 authenticated requests a minute
+          # against the build endpoints, so 15s polling is nowhere near the limit.
+          code=unknown
+          for _ in $(seq 120); do
+            sleep 15
+            build=$(curl --fail-with-body -sS -H "$auth" "$api/builds/$id/")
+            code=$(jq -r '.state.code' <<<"$build")
+            echo "  $code"
+            case "$code" in finished|cancelled) break ;; esac
+          done
+
+          if [ "$code" != finished ]; then
+            echo "::error::Read the Docs build $id did not finish (state: $code). $url"
+            exit 1
+          fi
+          if [ "$(jq -r '.success' <<<"$build")" != true ]; then
+            echo "::error::Read the Docs build $id failed. $url"
+            exit 1
+          fi
+          echo "Build $id succeeded."
