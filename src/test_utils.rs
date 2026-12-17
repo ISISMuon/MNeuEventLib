@@ -5,13 +5,12 @@
 
 use anyhow::Result;
 
-use hdf5::types::{VarLenAscii, VarLenUnicode};
+use hdf5::types::VarLenUnicode;
 use hdf5::{Dataset, File, Group, H5Type};
-use ndarray::Array1;
+use ndarray::{arr0, Array1};
 use tempfile::NamedTempFile;
 
-use crate::consts::{DEFAULT_HIST_MAX_TIME, DEFAULT_HIST_MIN_TIME, DEFAULT_HIST_N_BINS};
-use crate::data::NexusData;
+use crate::data::{read_default_tof_binning, NexusData};
 
 const FLOAT_EVENT_FIELDS: [&str; 3] = ["event_time_offset", "pulse_height", "event_time_zero"];
 const INT_EVENT_FIELDS: [&str; 3] = ["event_id", "event_index", "period_number"];
@@ -125,7 +124,7 @@ impl MockData {
             .with_data(&tof)
             .create("time_of_flight")?;
         use std::str::FromStr;
-        let unit_val = VarLenUnicode::from_str(unit)?;
+        let unit_val = arr0(VarLenUnicode::from_str(unit)?);
         let attr = dataset
             .new_attr_builder()
             .with_data(&unit_val)
@@ -164,61 +163,8 @@ impl MockData {
                 }
             }
         }
-        let (default_min_time, default_max_time, default_n_bins) = self
-            .nxs_file
-            .group("raw_data_1")
-            .ok()
-            .and_then(|raw| raw.group("detector_1").ok())
-            .and_then(|det| det.dataset("time_of_flight").ok())
-            .and_then(|dataset| {
-                let tof = dataset.read_1d::<f64>().ok()?;
-                if tof.len() < 2 {
-                    return None;
-                }
-                let n_bins = tof.len() - 1;
-                let min_val = tof[0];
-                let max_val = tof[n_bins];
-                if !min_val.is_finite()
-                    || !max_val.is_finite()
-                    || min_val < 0.0
-                    || max_val <= min_val
-                {
-                    return None;
-                }
-
-                let unit = dataset
-                    .attr("units")
-                    .or_else(|_| dataset.attr("unit"))
-                    .ok()
-                    .and_then(|attr| {
-                        attr.read_scalar::<VarLenUnicode>()
-                            .map(|u| u.to_string())
-                            .or_else(|_| attr.read_scalar::<VarLenAscii>().map(|u| u.to_string()))
-                            .ok()
-                    });
-
-                let scale_to_ns = match unit {
-                    Some(u) => {
-                        let trimmed = u.trim().to_lowercase();
-                        match trimmed.as_str() {
-                            "ns" | "nanoseconds" | "nanosecond" => 1.0,
-                            "s" | "seconds" | "second" => 1e9,
-                            "us" | "µs" | "usec" | "microseconds" | "microsecond" | "" => 1000.0,
-                            _ => return None,
-                        }
-                    }
-                    None => 1000.0,
-                };
-
-                let min_time = (min_val * scale_to_ns).round() as u32;
-                let max_time = (max_val * scale_to_ns).round() as u32;
-                Some((min_time, max_time, n_bins))
-            })
-            .unwrap_or((
-                DEFAULT_HIST_MIN_TIME,
-                DEFAULT_HIST_MAX_TIME,
-                DEFAULT_HIST_N_BINS,
-            ));
+        let (default_min_time, default_max_time, default_n_bins) =
+            read_default_tof_binning(&raw_data);
 
         Ok(NexusData {
             filename: "temp".to_string(),

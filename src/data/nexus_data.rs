@@ -3,13 +3,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Error, Result};
-use hdf5::types::{TypeDescriptor, VarLenAscii, VarLenUnicode};
-use hdf5::{Dataset, File, Group};
+use hdf5::types::{FixedAscii, FixedUnicode, TypeDescriptor, VarLenAscii, VarLenUnicode};
+use hdf5::{Attribute, Dataset, File, Group, H5Type};
 use ndarray::{s, Array1};
 use numpy::{PyArray1, ToPyArray};
 use pyo3::prelude::{pyclass, pymethods, Bound, PyDictMethods, Python};
 use pyo3::types::PyDict;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use seq_macro::seq;
 
 use crate::consts::{DEFAULT_HIST_MAX_TIME, DEFAULT_HIST_MIN_TIME, DEFAULT_HIST_N_BINS};
 use crate::data::SampleLog;
@@ -370,28 +371,97 @@ impl NexusData {
     }
 }
 
+/// Read a single string element (scalar or 1-element array) from an HDF5 attribute.
+fn read_single_string<T>(attr: &Attribute) -> Option<String>
+where
+    T: H5Type + AsRef<str>,
+{
+    if attr.size() != 1 {
+        return None;
+    }
+    attr.read_dyn::<T>()
+        .ok()?
+        .into_iter()
+        .next()
+        .map(|s| s.as_ref().to_owned())
+}
+
 /// Read the `units` attribute of a dataset, if present.
 ///
 /// Parameters
 /// ----------
 /// dataset: &Dataset
-///     The  dataset for the histogram bins.
+///     The dataset for the histogram bins.
 ///
 /// Returns
 /// -------
 /// Option<String>
-///     An optional sting of the units used for the bins.
+///     An optional string of the units used for the bins.
 fn read_units(dataset: &Dataset) -> Option<String> {
-    dataset
+    let attr = dataset
         .attr("units")
         .or_else(|_| dataset.attr("unit"))
+        .ok()?;
+    match attr.dtype().ok()?.to_descriptor().ok()? {
+        TypeDescriptor::VarLenUnicode => read_single_string::<VarLenUnicode>(&attr),
+        TypeDescriptor::VarLenAscii => read_single_string::<VarLenAscii>(&attr),
+        TypeDescriptor::FixedAscii(len) => seq!(N in 1..=128 {
+            match len {
+                #(N => read_single_string::<FixedAscii<N>>(&attr),)*
+                _ => None,
+            }
+        }),
+        TypeDescriptor::FixedUnicode(len) => seq!(N in 1..=128 {
+            match len {
+                #(N => read_single_string::<FixedUnicode<N>>(&attr),)*
+                _ => None,
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Extract default histogram binning `(min_time_ns, max_time_ns, n_bins)` from
+/// `detector_1/time_of_flight`, falling back to global defaults if absent or invalid.
+pub(crate) fn read_default_tof_binning(data: &Group) -> (u32, u32, usize) {
+    data.group("detector_1")
         .ok()
-        .and_then(|attr| {
-            attr.read_scalar::<VarLenUnicode>()
-                .map(|u| u.to_string())
-                .or_else(|_| attr.read_scalar::<VarLenAscii>().map(|u| u.to_string()))
-                .ok()
+        .and_then(|det| det.dataset("time_of_flight").ok())
+        .and_then(|dataset| {
+            let tof = dataset.read_1d::<f64>().ok()?;
+            if tof.len() < 2 {
+                return None;
+            }
+            let n_bins = tof.len() - 1;
+            let min_val = tof[0];
+            let max_val = tof[n_bins];
+            if !min_val.is_finite() || !max_val.is_finite() || min_val < 0.0 || max_val <= min_val {
+                return None;
+            }
+
+            // Check that the data is in microseconds and not ns
+            let scale_to_ns = match read_units(&dataset) {
+                Some(unit) => {
+                    let u = unit.trim().to_lowercase();
+                    match u.as_str() {
+                        "ns" | "nanoseconds" | "nanosecond" => 1.0,
+                        "s" | "seconds" | "second" => 1e9,
+                        "us" | "µs" | "usec" | "microseconds" | "microsecond" | "" => 1000.0,
+                        _ => return None,
+                    }
+                }
+                None => 1000.0,
+            };
+
+            let min_time = (min_val * scale_to_ns).round() as u32;
+            let max_time = (max_val * scale_to_ns).round() as u32;
+            Some((min_time, max_time, n_bins))
         })
+        .unwrap_or((
+            DEFAULT_HIST_MIN_TIME,
+            DEFAULT_HIST_MAX_TIME,
+            DEFAULT_HIST_N_BINS,
+        ))
 }
 
 /// Load the data in a Nexus event data file into a NexusDataobject.
@@ -441,45 +511,7 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         }
     }
 
-    let (default_min_time, default_max_time, default_n_bins) = data
-        .group("detector_1")
-        .ok()
-        .and_then(|det| det.dataset("time_of_flight").ok())
-        .and_then(|dataset| {
-            let tof = dataset.read_1d::<f64>().ok()?;
-            if tof.len() < 2 {
-                return None;
-            }
-            let n_bins = tof.len() - 1;
-            let min_val = tof[0];
-            let max_val = tof[n_bins];
-            if !min_val.is_finite() || !max_val.is_finite() || min_val < 0.0 || max_val <= min_val {
-                return None;
-            }
-
-            // Check that the data is in microseconds and not ns
-            let scale_to_ns = match read_units(&dataset) {
-                Some(unit) => {
-                    let u = unit.trim().to_lowercase();
-                    match u.as_str() {
-                        "ns" | "nanoseconds" | "nanosecond" => 1.0,
-                        "s" | "seconds" | "second" => 1e9,
-                        "us" | "µs" | "usec" | "microseconds" | "microsecond" | "" => 1000.0,
-                        _ => return None,
-                    }
-                }
-                None => 1000.0,
-            };
-
-            let min_time = (min_val * scale_to_ns).round() as u32;
-            let max_time = (max_val * scale_to_ns).round() as u32;
-            Some((min_time, max_time, n_bins))
-        })
-        .unwrap_or((
-            DEFAULT_HIST_MIN_TIME,
-            DEFAULT_HIST_MAX_TIME,
-            DEFAULT_HIST_N_BINS,
-        ));
+    let (default_min_time, default_max_time, default_n_bins) = read_default_tof_binning(&data);
 
     let n_events = specs.size();
     let n_frames = frames.size();
@@ -512,7 +544,8 @@ mod tests {
 
     use super::*;
     use crate::test_utils::MockData;
-    use hdf5::types::{VarLenAscii, VarLenUnicode};
+    use hdf5::types::{FixedAscii, VarLenAscii, VarLenUnicode};
+    use ndarray::arr0;
 
     fn test_data() -> (NexusData, std::sync::MutexGuard<'static, ()>) {
         let guard = crate::test_utils::lock_hdf5_test();
@@ -929,7 +962,7 @@ mod tests {
                 .with_data(&tof_edges)
                 .create("time_of_flight")
                 .unwrap();
-            let unit = VarLenUnicode::from_str("microseconds").unwrap();
+            let unit = arr0(VarLenUnicode::from_str("microseconds").unwrap());
             dataset
                 .new_attr_builder()
                 .with_data(&unit)
@@ -977,7 +1010,7 @@ mod tests {
                 .with_data(&tof_edges)
                 .create("time_of_flight")
                 .unwrap();
-            let unit = VarLenUnicode::from_str("nanoseconds").unwrap();
+            let unit = arr0(VarLenUnicode::from_str("nanoseconds").unwrap());
             dataset
                 .new_attr_builder()
                 .with_data(&unit)
@@ -1025,7 +1058,7 @@ mod tests {
                 .with_data(&tof_edges)
                 .create("time_of_flight")
                 .unwrap();
-            let unit = VarLenUnicode::from_str("kelvin").unwrap();
+            let unit = arr0(VarLenUnicode::from_str("kelvin").unwrap());
             dataset
                 .new_attr_builder()
                 .with_data(&unit)
@@ -1057,6 +1090,54 @@ mod tests {
             assert_eq!(loaded.default_min_time, DEFAULT_HIST_MIN_TIME);
             assert_eq!(loaded.default_max_time, DEFAULT_HIST_MAX_TIME);
             assert_eq!(loaded.default_n_bins, DEFAULT_HIST_N_BINS);
+        }
+
+        // 4. With fixed-length ASCII "ns" (common in NeXus C API files)
+        {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let file = File::create(temp.path()).unwrap();
+            let raw = file.create_group("raw_data_1").unwrap();
+            let events = raw.create_group("detector_1_events").unwrap();
+            let det = raw.create_group("detector_1").unwrap();
+
+            let tof_edges = Array1::linspace(10000.0, 50000.0, 5);
+            let dataset = det
+                .new_dataset_builder()
+                .with_data(&tof_edges)
+                .create("time_of_flight")
+                .unwrap();
+            let unit = arr0(FixedAscii::<2>::from_ascii("ns").unwrap());
+            dataset
+                .new_attr_builder()
+                .with_data(&unit)
+                .create("units")
+                .unwrap();
+
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u32>::zeros(1))
+                .create("event_id")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_offset")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u64>::zeros(1))
+                .create("event_index")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_zero")
+                .unwrap();
+
+            let loaded = load_data(temp.path(), 64, 1024).unwrap();
+            assert_eq!(loaded.default_min_time, 10_000);
+            assert_eq!(loaded.default_max_time, 50_000);
+            assert_eq!(loaded.default_n_bins, 4);
         }
     }
 
