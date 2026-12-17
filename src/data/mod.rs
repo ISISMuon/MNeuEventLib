@@ -1,6 +1,8 @@
 //! A module for handling input data.
 
 mod nexus_data;
+#[cfg(test)]
+pub(crate) use nexus_data::read_default_tof_binning;
 pub use nexus_data::NexusData;
 mod sample_logs;
 pub use sample_logs::SampleLog;

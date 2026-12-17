@@ -3,14 +3,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Error, Result};
-use hdf5::{Dataset, File, Group};
+use hdf5::types::{FixedAscii, FixedUnicode, TypeDescriptor, VarLenAscii, VarLenUnicode};
+use hdf5::{Attribute, Dataset, File, Group, H5Type};
 use ndarray::{s, Array1};
 use numpy::{PyArray1, ToPyArray};
 use pyo3::prelude::{pyclass, pymethods, Bound, PyDictMethods, Python};
 use pyo3::types::PyDict;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use seq_macro::seq;
 
+use crate::consts::{DEFAULT_HIST_MAX_TIME, DEFAULT_HIST_MIN_TIME, DEFAULT_HIST_N_BINS};
 use crate::data::SampleLog;
+use crate::stats::Histogram;
 
 /// Class for storing a Nexus event file.
 #[pyclass(from_py_object)]
@@ -20,25 +24,43 @@ pub struct NexusData {
     pub filename: String,
     pub specs: Dataset,
     pub times: Dataset,
-    pub ampl: Dataset,
+    pub ampl: Option<Dataset>,
     pub frames: Dataset,
     pub frame_times: Dataset,
-    pub periods: Dataset,
-    pub sample_logs: Group,
+    pub periods: Array1<u32>,
+    pub sample_logs: Option<Group>,
+    pub run_logs: Option<Group>,
     #[pyo3(get)]
     pub sample_log_names: Vec<String>,
     pub n_events: usize, // the total number of events
     pub n_frames: usize,
     pub n_spec: usize,     // the number of detectors
     pub chunk_size: usize, // the size of the data chunks
+    #[pyo3(get)]
+    pub default_min_time: u32,
+    #[pyo3(get)]
+    pub default_max_time: u32,
+    #[pyo3(get)]
+    pub default_n_bins: usize,
 }
 
 #[pymethods]
 impl NexusData {
-    /// used for testing
-    fn get_frame_times<'py>(slf: &Bound<'py, NexusData>) -> Bound<'py, PyArray1<u64>> {
+    /// Retrieve the frame start times.
+    ///
+    /// Parameters
+    /// ----------
+    /// slf: &Bound<NexusData>
+    ///     Reference to the Python NexusData instance.
+    ///
+    /// Returns
+    /// -------
+    /// PyArray1<u64>
+    ///     The start time of each frame in nanoseconds.
+    fn get_frame_times<'py>(slf: &Bound<'py, NexusData>) -> Result<Bound<'py, PyArray1<u64>>> {
         let py = slf.py();
-        slf.borrow().frame_times.read_1d().unwrap().to_pyarray(py)
+        let frame_times = slf.borrow().read_frame_times()?;
+        Ok(frame_times.to_pyarray(py))
     }
 
     // Python wrapper for get_sample_log, to avoid having to make SampleLog a pyclass
@@ -128,24 +150,87 @@ impl NexusData {
 }
 
 impl NexusData {
-    /// Retreve the data for a sample log.
+    /// Read the frame start times as integer nanoseconds (u64).
+    /// If the dataset is floating point (seconds), convert to nanoseconds.
+    ///
+    /// Returns
+    /// -------
+    /// Result<Array1<u64>>
+    ///     The start time of each frame in nanoseconds.
+    pub fn read_frame_times(&self) -> Result<Array1<u64>> {
+        let desc = self.frame_times.dtype()?.to_descriptor()?;
+        match desc {
+            TypeDescriptor::Float(_) => {
+                let times_f64: Array1<f64> = self.frame_times.read_1d()?;
+                Ok(times_f64.mapv(|t| (t * 1e9).round() as u64))
+            }
+            _ => {
+                let times_u64: Array1<u64> = self.frame_times.read_1d()?;
+                Ok(times_u64)
+            }
+        }
+    }
+
     pub fn new(filename: String, n_spec: usize, chunk_size: usize) -> Result<Self> {
         let path = Path::new(&filename);
         load_data(path, n_spec, chunk_size)
     }
+
+    /// Construct a default Histogram configured with this dataset's default binning.
+    ///
+    /// Returns
+    /// -------
+    /// Histogram
+    ///    A histogram with default binning
+    pub fn default_histogram(&self) -> Histogram {
+        Histogram::with_bins(
+            self.default_min_time,
+            self.default_max_time,
+            self.default_n_bins,
+        )
+    }
+
+    /// Find the HDF5 group containing `time` and `value` for a log name,
+    /// searching `selog/<log_name>/value_log` first, then `runlog/<log_name>`.
+    ///
+    /// Parameters
+    /// ----------
+    /// log_name: String
+    ///     The name of the log (sample or run)
+    ///
+    /// Returns
+    /// -------
+    /// Option<Group>
+    ///     The group object containing the relevant datasets, or None if the dataset is not found.
+    fn find_log_group(&self, log_name: &str) -> Option<Group> {
+        self.sample_logs
+            .as_ref()
+            .and_then(|g| g.group(log_name).ok())
+            .and_then(|g| g.group("value_log").ok())
+            .or_else(|| self.run_logs.as_ref().and_then(|g| g.group(log_name).ok()))
+    }
+
+    /// Retrieve the data for a sample log.
+    ///
+    /// Parameters
+    /// ----------
+    /// log_name: &String
+    ///     The name of the sample log to retrieve.
+    ///
+    /// Returns
+    /// -------
+    /// Result<SampleLog>
+    ///     The retrieved sample log.
     pub fn get_sample_log(&self, log_name: &String) -> Result<SampleLog> {
-        let log = match self.sample_logs.group(log_name) {
-            Ok(group) => group,
-            Err(_) => return Err(Error::msg(format!("Sample log {log_name} not found!"))),
-        };
-        let log_data = log.group("value_log")?;
+        let log_data = self
+            .find_log_group(log_name)
+            .ok_or_else(|| Error::msg(format!("Sample log {log_name} not found!")))?;
 
         let time: Array1<f64> = log_data.dataset("time")?.read_1d()?;
-        let value: Dataset = log_data.dataset("value")?;
+        let value = log_data.dataset("value")?;
         SampleLog::new(log_name, time, value)
     }
 
-    /// Get the value logs associated with a list of sample log names.
     pub fn get_sample_logs(
         &self,
         log_names: HashSet<String>,
@@ -159,6 +244,20 @@ impl NexusData {
     /// Get the histogram of amplitudes and the max height.
     ///
     /// If `detector` is given, only events recorded by that detector are counted.
+    ///
+    /// Parameters
+    /// ----------
+    /// max_height: Option<f64>
+    ///     The maximum height to use. If None, the maximum amplitude in the data is used.
+    /// n_bins: usize
+    ///     The number of equal-width bins to use.
+    /// detector: Option<usize>
+    ///     The detector to create an amplitude histogram for. If None, all detectors are used.
+    ///
+    /// Returns
+    /// -------
+    /// Result<(Array1<usize>, f64)>
+    ///     A tuple containing the histogram counts and the max height used.
     #[inline(always)]
     fn get_ampl_histogram(
         &self,
@@ -175,16 +274,24 @@ impl NexusData {
                 )));
             }
         }
+        let ampl_dataset = match &self.ampl {
+            Some(dataset) => dataset,
+            None => {
+                return Err(Error::msg(
+                    "Dataset does not contain amplitude data (pulse_height).",
+                ))
+            }
+        };
         let max = match max_height {
             Some(height) if height.is_finite() => height,
             Some(_) => return Err(Error::msg("max_height must be finite.")),
-            None => self.get_dataset_max(&self.ampl)?,
+            None => self.get_dataset_max(ampl_dataset)?,
         };
         if n_bins == 0 {
             return Err(Error::msg("n_bins must be greater than 0."));
         }
         let width = max / n_bins as f64;
-        let n_ampl = self.ampl.size();
+        let n_ampl = ampl_dataset.size();
 
         // parallel iterate over chunks
         let results = Array1::from_iter(
@@ -196,8 +303,7 @@ impl NexusData {
                 .map(|start| -> (Array1<f64>, Option<Array1<u32>>) {
                     let end = min(start + self.chunk_size, n_ampl);
                     let array_slice = s![start..end];
-                    let chunk = self
-                        .ampl
+                    let chunk = ampl_dataset
                         .read_slice_1d(array_slice)
                         .expect("Failed to read amplitude data.");
                     let specs = detector.map(|_| {
@@ -243,7 +349,6 @@ impl NexusData {
         Ok((results, max))
     }
 
-    /// Get the maximum value of a dataset.
     #[inline(always)]
     fn get_dataset_max(&self, dataset: &Dataset) -> Result<f64> {
         let n_data = dataset.size();
@@ -264,6 +369,99 @@ impl NexusData {
             .max_by(|a, b| a.partial_cmp(b).unwrap())
             .unwrap())
     }
+}
+
+/// Read a single string element (scalar or 1-element array) from an HDF5 attribute.
+fn read_single_string<T>(attr: &Attribute) -> Option<String>
+where
+    T: H5Type + AsRef<str>,
+{
+    if attr.size() != 1 {
+        return None;
+    }
+    attr.read_dyn::<T>()
+        .ok()?
+        .into_iter()
+        .next()
+        .map(|s| s.as_ref().to_owned())
+}
+
+/// Read the `units` attribute of a dataset, if present.
+///
+/// Parameters
+/// ----------
+/// dataset: &Dataset
+///     The dataset for the histogram bins.
+///
+/// Returns
+/// -------
+/// Option<String>
+///     An optional string of the units used for the bins.
+fn read_units(dataset: &Dataset) -> Option<String> {
+    let attr = dataset
+        .attr("units")
+        .or_else(|_| dataset.attr("unit"))
+        .ok()?;
+    match attr.dtype().ok()?.to_descriptor().ok()? {
+        TypeDescriptor::VarLenUnicode => read_single_string::<VarLenUnicode>(&attr),
+        TypeDescriptor::VarLenAscii => read_single_string::<VarLenAscii>(&attr),
+        TypeDescriptor::FixedAscii(len) => seq!(N in 1..=128 {
+            match len {
+                #(N => read_single_string::<FixedAscii<N>>(&attr),)*
+                _ => None,
+            }
+        }),
+        TypeDescriptor::FixedUnicode(len) => seq!(N in 1..=128 {
+            match len {
+                #(N => read_single_string::<FixedUnicode<N>>(&attr),)*
+                _ => None,
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Extract default histogram binning `(min_time_ns, max_time_ns, n_bins)` from
+/// `detector_1/time_of_flight`, falling back to global defaults if absent or invalid.
+pub(crate) fn read_default_tof_binning(data: &Group) -> (u32, u32, usize) {
+    data.group("detector_1")
+        .ok()
+        .and_then(|det| det.dataset("time_of_flight").ok())
+        .and_then(|dataset| {
+            let tof = dataset.read_1d::<f64>().ok()?;
+            if tof.len() < 2 {
+                return None;
+            }
+            let n_bins = tof.len() - 1;
+            let min_val = tof[0];
+            let max_val = tof[n_bins];
+            if !min_val.is_finite() || !max_val.is_finite() || min_val < 0.0 || max_val <= min_val {
+                return None;
+            }
+
+            // Check that the data is in microseconds and not ns
+            let scale_to_ns = match read_units(&dataset) {
+                Some(unit) => {
+                    let u = unit.trim().to_lowercase();
+                    match u.as_str() {
+                        "ns" | "nanoseconds" | "nanosecond" => 1.0,
+                        "s" | "seconds" | "second" => 1e9,
+                        "us" | "µs" | "usec" | "microseconds" | "microsecond" | "" => 1000.0,
+                        _ => return None,
+                    }
+                }
+                None => 1000.0,
+            };
+
+            let min_time = (min_val * scale_to_ns).round() as u32;
+            let max_time = (max_val * scale_to_ns).round() as u32;
+            Some((min_time, max_time, n_bins))
+        })
+        .unwrap_or((
+            DEFAULT_HIST_MIN_TIME,
+            DEFAULT_HIST_MAX_TIME,
+            DEFAULT_HIST_N_BINS,
+        ))
 }
 
 /// Load the data in a Nexus event data file into a NexusDataobject.
@@ -289,14 +487,31 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
 
     let specs = events.dataset("event_id")?;
     let times = events.dataset("event_time_offset")?;
-    let ampl = events.dataset("pulse_height")?;
+    let ampl = events.dataset("pulse_height").ok();
 
     let frames = events.dataset("event_index")?;
     let frame_times = events.dataset("event_time_zero")?;
-    let periods = events.dataset("period_number")?;
+    let periods = match events.dataset("period_number") {
+        Ok(dataset) => dataset.read_1d()?,
+        Err(_) => Array1::<u32>::zeros(frames.size()),
+    };
 
-    let sample_logs = data.group("selog")?;
-    let sample_log_names = sample_logs.member_names()?;
+    let sample_logs = data.group("selog").ok();
+    let run_logs = data.group("runlog").ok();
+    let mut sample_log_names = Vec::new();
+    // Collect all of the sample and run logs.
+    // Sometimes muon sample logs are empty due to a bug in event formation.
+    for group in [&sample_logs, &run_logs].into_iter().flatten() {
+        if let Ok(names) = group.member_names() {
+            for name in names {
+                if !sample_log_names.contains(&name) {
+                    sample_log_names.push(name);
+                }
+            }
+        }
+    }
+
+    let (default_min_time, default_max_time, default_n_bins) = read_default_tof_binning(&data);
 
     let n_events = specs.size();
     let n_frames = frames.size();
@@ -311,11 +526,15 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         frame_times,
         periods,
         sample_logs,
+        run_logs,
         sample_log_names,
         n_events,
         n_frames,
         n_spec,
         chunk_size,
+        default_min_time,
+        default_max_time,
+        default_n_bins,
     })
 }
 
@@ -325,7 +544,8 @@ mod tests {
 
     use super::*;
     use crate::test_utils::MockData;
-    use hdf5::types::{VarLenAscii, VarLenUnicode};
+    use hdf5::types::{FixedAscii, VarLenAscii, VarLenUnicode};
+    use ndarray::arr0;
 
     fn test_data() -> (NexusData, std::sync::MutexGuard<'static, ()>) {
         let guard = crate::test_utils::lock_hdf5_test();
@@ -351,12 +571,83 @@ mod tests {
         assert!(data.is_err())
     }
 
-    /// Test the sample log names are correctly loaded in.
+    /// Test the sample log names are correctly loaded in (from both selog and runlog).
     #[test]
     fn test_sample_log_names() {
         let (data, _guard) = test_data();
 
-        assert_eq!(data.sample_log_names, vec!("Temp".to_string()))
+        assert!(data.sample_log_names.contains(&"Temp".to_string()));
+        assert_eq!(data.sample_log_names.len(), 1);
+    }
+
+    /// Test that a runlog can be loaded from mock data.
+    #[test]
+    fn test_load_mock_run_log() {
+        let mock = MockData::new().unwrap();
+        mock.add_run_log(
+            "pressure",
+            Array1::from_vec(vec![0., 10., 20.]),
+            Array1::from_vec(vec![1.5, 2.5, 3.5]),
+        )
+        .unwrap();
+        let data = mock.create(64, 1048576).unwrap();
+
+        assert!(data.sample_log_names.contains(&"pressure".to_string()));
+        let log = data.get_sample_log(&"pressure".to_string()).unwrap();
+        assert_eq!(log.name(), "pressure");
+        match log {
+            SampleLog::F64(val_log) => {
+                assert_eq!(val_log.time, Array1::from_vec(vec![0., 10., 20.]));
+                assert_eq!(val_log.value, Array1::from_vec(vec![1.5, 2.5, 3.5]));
+            }
+            _ => panic!("Expected SampleLog::F64"),
+        }
+    }
+
+    /// Test loading runlog metadata.
+    #[test]
+    fn test_load_runlog_metadata() {
+        let mock = MockData::new().unwrap();
+        mock.add_run_log(
+            "dae_beam_current",
+            Array1::from_vec(vec![0., 10., 20.]),
+            Array1::from_vec(vec![1.5f32, 2.5, 3.5]),
+        )
+        .unwrap();
+        mock.add_run_log(
+            "good_frames",
+            Array1::from_vec(vec![0., 10., 20.]),
+            Array1::from_vec(vec![100i32, 200, 300]),
+        )
+        .unwrap();
+        let data = mock.create(64, 1048576).unwrap();
+
+        assert!(data
+            .sample_log_names
+            .contains(&"dae_beam_current".to_string()));
+        assert!(data.sample_log_names.contains(&"good_frames".to_string()));
+
+        let beam_log = data
+            .get_sample_log(&"dae_beam_current".to_string())
+            .unwrap();
+        assert_eq!(beam_log.name(), "dae_beam_current");
+        match beam_log {
+            SampleLog::F32(val_log) => {
+                assert_eq!(val_log.time, Array1::from_vec(vec![0., 10., 20.]));
+                assert_eq!(val_log.value, Array1::from_vec(vec![1.5f32, 2.5, 3.5]));
+            }
+            _ => panic!("Expected SampleLog::F32 for dae_beam_current"),
+        }
+
+        let frames_log = data.get_sample_log(&"good_frames".to_string()).unwrap();
+        assert_eq!(frames_log.name(), "good_frames");
+        match frames_log {
+            SampleLog::I32(val_log) => {
+                assert_eq!(val_log.time, Array1::from_vec(vec![0., 10., 20.]));
+                assert_eq!(val_log.value, Array1::from_vec(vec![100i32, 200, 300]));
+            }
+            _ => panic!("Expected SampleLog::I32 for good_frames"),
+        }
     }
 
     /// Test that an existing sample log can be read successfully.
@@ -521,6 +812,372 @@ mod tests {
         assert_eq!(
             repr,
             "Dataset: ./tests/test_data/HIFI00195790.nxs".to_string()
+        );
+    }
+
+    /// Test loading file without period_number defaults to dataset of zeros with length matching frames.
+    #[test]
+    fn test_load_data_without_period_number() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+        let _logs = raw.create_group("selog").unwrap();
+
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(10))
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(10))
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(10))
+            .create("pulse_height")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u64>::zeros(5))
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(5))
+            .create("event_time_zero")
+            .unwrap();
+
+        let loaded = load_data(temp.path(), 64, 1024).unwrap();
+        assert_eq!(loaded.periods.len(), 5);
+        assert_eq!(loaded.periods, Array1::<u32>::zeros(5));
+    }
+
+    /// Test loading file without pulse_height defaults to None.
+    #[test]
+    fn test_load_data_without_pulse_height() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+        let _logs = raw.create_group("selog").unwrap();
+
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(7))
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(7))
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u64>::zeros(3))
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(3))
+            .create("event_time_zero")
+            .unwrap();
+
+        let loaded = load_data(temp.path(), 64, 1024).unwrap();
+        assert!(loaded.ampl.is_none());
+        assert_eq!(loaded.n_events, 7);
+        assert_eq!(loaded.default_min_time, DEFAULT_HIST_MIN_TIME);
+        assert_eq!(loaded.default_max_time, DEFAULT_HIST_MAX_TIME);
+        assert_eq!(loaded.default_n_bins, DEFAULT_HIST_N_BINS);
+    }
+
+    /// Test loading file with time_of_flight extracts default histogram settings.
+    #[test]
+    fn test_load_data_with_time_of_flight() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+        let det = raw.create_group("detector_1").unwrap();
+
+        let tof_edges = Array1::linspace(4000.0, 99000.0, 501);
+        det.new_dataset_builder()
+            .with_data(&tof_edges)
+            .create("time_of_flight")
+            .unwrap();
+
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(4))
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(4))
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u64>::zeros(2))
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(2))
+            .create("event_time_zero")
+            .unwrap();
+
+        let loaded = load_data(temp.path(), 64, 1024).unwrap();
+        assert_eq!(loaded.default_min_time, 4_000_000);
+        assert_eq!(loaded.default_max_time, 99_000_000);
+        assert_eq!(loaded.default_n_bins, 500);
+
+        let hist = loaded.default_histogram();
+        assert_eq!(hist.min_time, 4_000_000);
+        assert_eq!(hist.max_time, 99_000_000);
+        assert_eq!(hist.n_bins, 500);
+    }
+
+    /// Test loading file with time_of_flight with explicit units.
+    #[test]
+    fn test_load_data_with_time_of_flight_units() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+
+        // 1. With explicit "microseconds"
+        {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let file = File::create(temp.path()).unwrap();
+            let raw = file.create_group("raw_data_1").unwrap();
+            let events = raw.create_group("detector_1_events").unwrap();
+            let det = raw.create_group("detector_1").unwrap();
+
+            let tof_edges = Array1::linspace(10.0, 50.0, 5); // 4 bins, 10 to 50 us
+            let dataset = det
+                .new_dataset_builder()
+                .with_data(&tof_edges)
+                .create("time_of_flight")
+                .unwrap();
+            let unit = arr0(VarLenUnicode::from_str("microseconds").unwrap());
+            dataset
+                .new_attr_builder()
+                .with_data(&unit)
+                .create("units")
+                .unwrap();
+
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u32>::zeros(1))
+                .create("event_id")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_offset")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u64>::zeros(1))
+                .create("event_index")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_zero")
+                .unwrap();
+
+            let loaded = load_data(temp.path(), 64, 1024).unwrap();
+            assert_eq!(loaded.default_min_time, 10_000);
+            assert_eq!(loaded.default_max_time, 50_000);
+            assert_eq!(loaded.default_n_bins, 4);
+        }
+
+        // 2. With explicit "nanoseconds" (no 1000x scaling)
+        {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let file = File::create(temp.path()).unwrap();
+            let raw = file.create_group("raw_data_1").unwrap();
+            let events = raw.create_group("detector_1_events").unwrap();
+            let det = raw.create_group("detector_1").unwrap();
+
+            let tof_edges = Array1::linspace(10000.0, 50000.0, 5); // 4 bins, 10000 to 50000 ns
+            let dataset = det
+                .new_dataset_builder()
+                .with_data(&tof_edges)
+                .create("time_of_flight")
+                .unwrap();
+            let unit = arr0(VarLenUnicode::from_str("nanoseconds").unwrap());
+            dataset
+                .new_attr_builder()
+                .with_data(&unit)
+                .create("units")
+                .unwrap();
+
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u32>::zeros(1))
+                .create("event_id")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_offset")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u64>::zeros(1))
+                .create("event_index")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_zero")
+                .unwrap();
+
+            let loaded = load_data(temp.path(), 64, 1024).unwrap();
+            assert_eq!(loaded.default_min_time, 10_000);
+            assert_eq!(loaded.default_max_time, 50_000);
+            assert_eq!(loaded.default_n_bins, 4);
+        }
+
+        // 3. With invalid/unsupported unit (falls back to defaults)
+        {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let file = File::create(temp.path()).unwrap();
+            let raw = file.create_group("raw_data_1").unwrap();
+            let events = raw.create_group("detector_1_events").unwrap();
+            let det = raw.create_group("detector_1").unwrap();
+
+            let tof_edges = Array1::linspace(10.0, 50.0, 5);
+            let dataset = det
+                .new_dataset_builder()
+                .with_data(&tof_edges)
+                .create("time_of_flight")
+                .unwrap();
+            let unit = arr0(VarLenUnicode::from_str("kelvin").unwrap());
+            dataset
+                .new_attr_builder()
+                .with_data(&unit)
+                .create("units")
+                .unwrap();
+
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u32>::zeros(1))
+                .create("event_id")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_offset")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u64>::zeros(1))
+                .create("event_index")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_zero")
+                .unwrap();
+
+            let loaded = load_data(temp.path(), 64, 1024).unwrap();
+            assert_eq!(loaded.default_min_time, DEFAULT_HIST_MIN_TIME);
+            assert_eq!(loaded.default_max_time, DEFAULT_HIST_MAX_TIME);
+            assert_eq!(loaded.default_n_bins, DEFAULT_HIST_N_BINS);
+        }
+
+        // 4. With fixed-length ASCII "ns" (common in NeXus C API files)
+        {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let file = File::create(temp.path()).unwrap();
+            let raw = file.create_group("raw_data_1").unwrap();
+            let events = raw.create_group("detector_1_events").unwrap();
+            let det = raw.create_group("detector_1").unwrap();
+
+            let tof_edges = Array1::linspace(10000.0, 50000.0, 5);
+            let dataset = det
+                .new_dataset_builder()
+                .with_data(&tof_edges)
+                .create("time_of_flight")
+                .unwrap();
+            let unit = arr0(FixedAscii::<2>::from_ascii("ns").unwrap());
+            dataset
+                .new_attr_builder()
+                .with_data(&unit)
+                .create("units")
+                .unwrap();
+
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u32>::zeros(1))
+                .create("event_id")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_offset")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u64>::zeros(1))
+                .create("event_index")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(1))
+                .create("event_time_zero")
+                .unwrap();
+
+            let loaded = load_data(temp.path(), 64, 1024).unwrap();
+            assert_eq!(loaded.default_min_time, 10_000);
+            assert_eq!(loaded.default_max_time, 50_000);
+            assert_eq!(loaded.default_n_bins, 4);
+        }
+    }
+
+    /// Test read_frame_times converts float seconds to integer nanoseconds.
+    #[test]
+    fn test_read_frame_times_float_conversion() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+        let _logs = raw.create_group("selog").unwrap();
+
+        let times_sec = Array1::from_vec(vec![0.5f64, 1.25, 2.0]);
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(3))
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f64>::zeros(3))
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u64>::zeros(3))
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&times_sec)
+            .create("event_time_zero")
+            .unwrap();
+
+        let loaded = load_data(temp.path(), 64, 1024).unwrap();
+        let frame_times = loaded.read_frame_times().unwrap();
+        assert_eq!(
+            frame_times,
+            Array1::from_vec(vec![500_000_000u64, 1_250_000_000, 2_000_000_000])
         );
     }
 }

@@ -108,9 +108,10 @@ impl BatchData {
             return Err(Error::msg("n_filter_sets must be greater than 0."));
         }
         let dataset = NexusData::new(filename, n_spec, chunk_size)?;
+        let default_hist = dataset.default_histogram();
         Ok(BatchData {
             dataset: Some(dataset),
-            results: (0..n_filter_sets).map(|_| Histogram::new()).collect(),
+            results: (0..n_filter_sets).map(|_| default_hist.clone()).collect(),
             filters: (0..n_filter_sets).map(|_| Filters::new()).collect(),
             labels: vec![None; n_filter_sets],
             data_changed: vec![true; n_filter_sets],
@@ -709,7 +710,11 @@ impl BatchData {
         let m = other.n_batches();
         let result_size = n * m;
 
-        let results = vec![Histogram::new(); result_size];
+        let default_hist = dataset
+            .as_ref()
+            .map(|data| data.default_histogram())
+            .unwrap_or_default();
+        let results = vec![default_hist; result_size];
 
         let data_changed = vec![true; result_size];
 
@@ -740,9 +745,14 @@ impl BatchData {
     /// Add a new batch, with an empty filter set and default histogram
     /// settings, to the end of this object.
     pub fn add_batch(&mut self) {
+        let default_hist = self
+            .dataset
+            .as_ref()
+            .map(|data| data.default_histogram())
+            .unwrap_or_default();
         self.filters.push(Filters::new());
         self.labels.push(None);
-        self.results.push(Histogram::new());
+        self.results.push(default_hist);
         self.data_changed.push(true);
     }
 
@@ -1466,9 +1476,10 @@ impl BatchData {
     /// Build a BatchData with `n_filter_sets` empty filter sets around an
     /// already-loaded dataset, so tests don't need a real .nxs file.
     pub fn from_dataset(dataset: NexusData, n_filter_sets: usize) -> BatchData {
+        let default_hist = dataset.default_histogram();
         BatchData {
             dataset: Some(dataset),
-            results: (0..n_filter_sets).map(|_| Histogram::new()).collect(),
+            results: (0..n_filter_sets).map(|_| default_hist.clone()).collect(),
             filters: (0..n_filter_sets).map(|_| Filters::new()).collect(),
             labels: vec![None; n_filter_sets],
             data_changed: vec![true; n_filter_sets],
@@ -1578,6 +1589,23 @@ mod tests {
         assert_eq!(batch.stale_indices(&[0, 1, 2]), vec![1]);
         // a set that isn't being saved shouldn't be recalculated
         assert!(batch.stale_indices(&[0, 2]).is_empty());
+    }
+
+    /// Test BatchData defaults when dataset has time_of_flight.
+    #[test]
+    fn test_batch_data_default_histogram_from_time_of_flight() {
+        let mock = MockData::new().unwrap();
+        let tof_edges = Array1::linspace(100.0, 500.0, 9); // 8 bins, 100 to 500 us
+        mock.add_time_of_flight(tof_edges).unwrap();
+        let dataset = mock.create(4, 1048576).unwrap();
+        let batch = BatchData::from_dataset(dataset, 2);
+
+        assert_eq!(batch.results[0].min_time, 100_000);
+        assert_eq!(batch.results[0].max_time, 500_000);
+        assert_eq!(batch.results[0].n_bins, 8);
+        assert_eq!(batch.results[1].min_time, 100_000);
+        assert_eq!(batch.results[1].max_time, 500_000);
+        assert_eq!(batch.results[1].n_bins, 8);
     }
 
     /// Changing one filter set should empty that set's histogram, leaving

@@ -5,11 +5,12 @@
 
 use anyhow::Result;
 
+use hdf5::types::VarLenUnicode;
 use hdf5::{Dataset, File, Group, H5Type};
-use ndarray::Array1;
+use ndarray::{arr0, Array1};
 use tempfile::NamedTempFile;
 
-use crate::data::NexusData;
+use crate::data::{read_default_tof_binning, NexusData};
 
 const FLOAT_EVENT_FIELDS: [&str; 3] = ["event_time_offset", "pulse_height", "event_time_zero"];
 const INT_EVENT_FIELDS: [&str; 3] = ["event_id", "event_index", "period_number"];
@@ -81,6 +82,57 @@ impl MockData {
         Ok(())
     }
 
+    /// Add a run log to the mock data object.
+    ///
+    /// Builds the `<name>/{time,value}` structure that NexusData expects for runlogs
+    /// (one less group than selog).
+    pub fn add_run_log<T>(&self, name: &str, time: Array1<f64>, value: Array1<T>) -> Result<()>
+    where
+        T: H5Type,
+    {
+        let raw_data = self.nxs_file.group("raw_data_1")?;
+        let run_logs = match raw_data.group("runlog") {
+            Ok(g) => g,
+            Err(_) => raw_data.create_group("runlog")?,
+        };
+        let log_group = run_logs.create_group(name)?;
+        log_group
+            .new_dataset_builder()
+            .with_data(&time)
+            .create("time")?;
+        log_group
+            .new_dataset_builder()
+            .with_data(&value)
+            .create("value")?;
+        Ok(())
+    }
+
+    /// Add a detector `time_of_flight` dataset to the mock data object.
+    pub fn add_time_of_flight(&self, tof: Array1<f64>) -> Result<()> {
+        self.add_time_of_flight_with_unit(tof, "microseconds")
+    }
+
+    /// Add a detector `time_of_flight` dataset with explicit unit to the mock data object.
+    pub fn add_time_of_flight_with_unit(&self, tof: Array1<f64>, unit: &str) -> Result<()> {
+        let raw_data = self.nxs_file.group("raw_data_1")?;
+        let detector = match raw_data.group("detector_1") {
+            Ok(group) => group,
+            Err(_) => raw_data.create_group("detector_1")?,
+        };
+        let dataset = detector
+            .new_dataset_builder()
+            .with_data(&tof)
+            .create("time_of_flight")?;
+        use std::str::FromStr;
+        let unit_val = arr0(VarLenUnicode::from_str(unit)?);
+        let attr = dataset
+            .new_attr_builder()
+            .with_data(&unit_val)
+            .create("units")?;
+        drop(attr);
+        Ok(())
+    }
+
     /// Turn the mock data object into a real NexusData object.
     pub fn create(&self, n_spec: usize, chunk_size: usize) -> Result<NexusData> {
         for field in FLOAT_EVENT_FIELDS {
@@ -98,21 +150,45 @@ impl MockData {
         let specs = self.event_data.dataset("event_id")?;
         let n_events = specs.size();
         let n_frames = self.event_data.dataset("period_number")?.size();
+        let raw_data = self.nxs_file.group("raw_data_1")?;
+        let sample_logs = raw_data.group("selog").ok();
+        let run_logs = raw_data.group("runlog").ok();
+        let mut sample_log_names = Vec::new();
+        for group in [&sample_logs, &run_logs].into_iter().flatten() {
+            if let Ok(names) = group.member_names() {
+                for name in names {
+                    if !sample_log_names.contains(&name) {
+                        sample_log_names.push(name);
+                    }
+                }
+            }
+        }
+        let (default_min_time, default_max_time, default_n_bins) =
+            read_default_tof_binning(&raw_data);
+
         Ok(NexusData {
             filename: "temp".to_string(),
             file: self.nxs_file.clone(),
             specs,
             times: self.event_data.dataset("event_time_offset")?,
-            ampl: self.event_data.dataset("pulse_height")?,
+            ampl: self.event_data.dataset("pulse_height").ok(),
             frames: self.event_data.dataset("event_index")?,
             frame_times: self.event_data.dataset("event_time_zero")?,
-            periods: self.event_data.dataset("period_number")?,
-            sample_logs: self.sample_logs.clone(),
-            sample_log_names: self.sample_logs.member_names()?,
+            periods: self
+                .event_data
+                .dataset("period_number")
+                .and_then(|ds| ds.read_1d())
+                .unwrap_or_else(|_| Array1::zeros(1)),
+            sample_logs,
+            run_logs,
+            sample_log_names,
             n_events,
             n_frames,
             n_spec,
             chunk_size,
+            default_min_time,
+            default_max_time,
+            default_n_bins,
         })
     }
 }
@@ -149,10 +225,10 @@ fn test_create_empty() {
     let nexus = create_result.unwrap();
     assert_eq!(nexus.specs.size(), 1);
     assert_eq!(nexus.times.size(), 1);
-    assert_eq!(nexus.ampl.size(), 1);
+    assert_eq!(nexus.ampl.as_ref().unwrap().size(), 1);
     assert_eq!(nexus.frames.size(), 1);
     assert_eq!(nexus.frame_times.size(), 1);
-    assert_eq!(nexus.periods.size(), 1);
+    assert_eq!(nexus.periods.len(), 1);
 }
 
 /// Test that creating an empty NexusData with an array predefined works.
@@ -170,8 +246,8 @@ fn test_create_with_arrays() {
     let nexus = create_result.unwrap();
     assert_eq!(nexus.specs.size(), 1);
     assert_eq!(nexus.times.read_1d::<f64>().unwrap(), vals);
-    assert_eq!(nexus.ampl.size(), 1);
+    assert_eq!(nexus.ampl.as_ref().unwrap().size(), 1);
     assert_eq!(nexus.frames.size(), 1);
     assert_eq!(nexus.frame_times.size(), 1);
-    assert_eq!(nexus.periods.size(), 1);
+    assert_eq!(nexus.periods.len(), 1);
 }

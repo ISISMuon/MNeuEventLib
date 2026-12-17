@@ -37,10 +37,22 @@ where
 /// been set places no constraint on the other.
 ///
 /// Not designed or maintained for API use. Function to be used by MNeuEventGUI.
+///
+/// Parameters
+/// ----------
+/// index: usize
+///     The index of the batch to retrieve filter times for.
+/// data: &BatchData
+///     The BatchData object containing the dataset and filter sets.
+///
+/// Returns
+/// -------
+/// Result<(Vec<u64>, Vec<u64>)>
+///     A tuple containing vectors of interval start times and end times in nanoseconds.
 #[pyfunction]
 pub fn _get_filter_times(index: usize, data: &BatchData) -> Result<(Vec<u64>, Vec<u64>)> {
     let dataset = &data.dataset.as_ref().unwrap();
-    let frame_times: Array1<u64> = dataset.frame_times.read_1d()?;
+    let frame_times: Array1<u64> = dataset.read_frame_times()?;
     let run_end = data.results[index].run_end(&frame_times);
     get_filter_times(dataset, &data.filters[index], run_end)
 }
@@ -48,12 +60,26 @@ pub fn _get_filter_times(index: usize, data: &BatchData) -> Result<(Vec<u64>, Ve
 /// Get the time ranges covered by all filters, non-overlapping.
 ///
 /// `run_end` is the end of the last frame, which exclude filters are inverted up to.
+///
+/// Parameters
+/// ----------
+/// data: &NexusData
+///     The NeXus dataset to query frame times and sample logs from.
+/// filters: &Filters
+///     The set of filters to extract time ranges from.
+/// run_end: u64
+///     The end of the last frame in nanoseconds.
+///
+/// Returns
+/// -------
+/// Result<(Vec<u64>, Vec<u64>)>
+///     A tuple containing vectors of start times and end times for all active filters.
 pub fn get_filter_times(
     data: &NexusData,
     filters: &Filters,
     run_end: u64,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
-    let frame_times: Array1<u64> = data.frame_times.read_1d()?;
+    let frame_times: Array1<u64> = data.read_frame_times()?;
     let min_time = frame_times[0];
 
     let (mut time_starts, mut time_ends) = filters.get_time_filter_times();
