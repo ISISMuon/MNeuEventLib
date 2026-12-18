@@ -52,7 +52,7 @@ where
 #[pyfunction]
 pub fn _get_filter_times(index: usize, data: &BatchData) -> Result<(Vec<u64>, Vec<u64>)> {
     let dataset = &data.dataset.as_ref().unwrap();
-    let frame_times: Array1<u64> = dataset.read_frame_times()?;
+    let frame_times = dataset.cached_frame_times()?;
     let run_end = data.results[index].run_end(&frame_times);
     get_filter_times(dataset, &data.filters[index], run_end)
 }
@@ -79,7 +79,7 @@ pub fn get_filter_times(
     filters: &Filters,
     run_end: u64,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
-    let frame_times: Array1<u64> = data.read_frame_times()?;
+    let frame_times = data.cached_frame_times()?;
     let min_time = frame_times[0];
 
     let (mut time_starts, mut time_ends) = filters.get_time_filter_times();

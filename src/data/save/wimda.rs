@@ -4,7 +4,7 @@ use anyhow::Result;
 use hdf5::types::VarLenUnicode;
 use hdf5::{File, Group};
 use jiff::{SignedDuration, ZonedDateTime};
-use ndarray::{arr0, Array1};
+use ndarray::arr0;
 
 use crate::consts::{FRAME_PERIOD_S, S_TO_NS};
 use crate::data::save::sample_logs::get_all_sample_logs;
@@ -62,6 +62,23 @@ pub struct WiMDAFile {
 }
 
 impl WiMDAFile {
+    /// Build a `WiMDAFile` representation from a dataset, filter set, and calculated histogram.
+    ///
+    /// Parameters
+    /// ----------
+    /// dataset: &NexusData
+    ///     The source NeXus dataset.
+    /// filters: &Filters
+    ///     The filter set applied to produce `results`.
+    /// results: &Histogram
+    ///     The calculated histogram results.
+    /// label: Option<String>
+    ///     An optional label identifying this batch/filter set.
+    ///
+    /// Returns
+    /// -------
+    /// Result<WiMDAFile>
+    ///     The constructed `WiMDAFile` ready to be written to disk.
     pub fn new(
         dataset: &NexusData,
         filters: &Filters,
@@ -85,7 +102,7 @@ impl WiMDAFile {
 
         let periods = Periods::new(results);
 
-        let frame_start_times: Array1<u64> = dataset.read_frame_times()?;
+        let frame_start_times = dataset.cached_frame_times()?;
         let selog = get_all_sample_logs(dataset, filters, results.run_end(&frame_start_times))?;
 
         Ok(WiMDAFile {
