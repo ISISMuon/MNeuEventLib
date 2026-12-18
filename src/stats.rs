@@ -129,18 +129,18 @@ impl Histogram {
     ///     The calculated histogram result.
     pub fn calculate(&self, data: &NexusData, filters: &Filters) -> Result<Histogram> {
         // get period data
-        let periods = data.periods.clone();
+        let periods = &data.periods;
         let n_periods = (*periods.iter().max().unwrap_or(&0) + 1) as usize;
 
         // set up data to parse things recorded by frame rather than by event
-        let start_index: Array1<usize> = data.frames.read_1d()?;
+        let start_index = data.cached_event_index()?;
 
         // get data for time filters
         let (time_starts, time_ends) = filters.get_time_filter_times();
 
         let filters_exist = !time_starts.is_empty() || !filters.sample_log_filters.is_empty();
 
-        let frame_start_times: Array1<u64> = data.read_frame_times()?;
+        let frame_start_times = data.cached_frame_times()?;
 
         let run_end = self.run_end(&frame_start_times);
 
@@ -179,7 +179,7 @@ impl Histogram {
         let n_frames = if n_periods == 1 {
             vec![weights.count()]
         } else {
-            get_period_frames(&periods, n_periods, &weights)
+            get_period_frames(periods, n_periods, &weights)
         };
 
         let min_ampl = filters.get_ampl(data.n_spec)?;
@@ -193,13 +193,13 @@ impl Histogram {
             periods,
             min_ampl,
             &weights,
-            start_index,
+            &start_index,
         );
         histogram.n_frames = n_frames.clone();
         histogram.n_good_frames = n_frames;
 
         (histogram.start_time, histogram.end_time) =
-            get_experiment_times(weights, frame_start_times);
+            get_experiment_times(&weights, &frame_start_times);
 
         Ok(histogram)
     }
@@ -253,16 +253,16 @@ pub fn get_period_frames(periods: &Array1<u32>, n_periods: usize, weights: &Weig
 ///
 /// Parameters
 /// ----------
-/// weights: Weights
+/// weights: &Weights
 ///     The frame weights indicating kept frames.
-/// frame_start_times: Array1<u64>
+/// frame_start_times: &Array1<u64>
 ///     The start time of each frame in nanoseconds.
 ///
 /// Returns
 /// -------
 /// (u64, u64)
 ///     A tuple containing the start time of the first kept frame and end time of the last kept frame.
-pub fn get_experiment_times(weights: Weights, frame_start_times: Array1<u64>) -> (u64, u64) {
+pub fn get_experiment_times(weights: &Weights, frame_start_times: &Array1<u64>) -> (u64, u64) {
     match (weights.get_first_one(), weights.get_last_one()) {
         (Some(first), Some(last)) => (frame_start_times[first], frame_start_times[last]),
         // return 0 time when all frames have been filtered out rather than crashing
@@ -302,13 +302,13 @@ struct ChunkData {
 ///     The number of time bins.
 /// n_periods: usize
 ///     The total number of periods.
-/// periods: Array1<u32>
+/// periods: &Array1<u32>
 ///     The period array for the frames.
 /// min_ampl: Array1<f64>
 ///     The minimum amplitude threshold for each detector.
 /// weights: &Weights
 ///     The frame weights mask.
-/// start_index: Array1<usize>
+/// start_index: &Array1<usize>
 ///     The starting event index for each frame.
 ///
 /// Returns
@@ -323,20 +323,21 @@ pub fn calculate_histograms(
     max_time: u32,
     n_bins: usize,
     n_periods: usize,
-    periods: Array1<u32>,
+    periods: &Array1<u32>,
     min_ampl: Array1<f64>,
     weights: &Weights,
-    start_index: Array1<usize>,
+    start_index: &Array1<usize>,
 ) -> Histogram {
     // Precompute reciprocal of bin width to replace inner loop floating-point divisions with fast multiplications
     let bin_width: f64 = (max_time - min_time) as f64 / n_bins as f64;
     let inv_bin_width: f64 = 1.0f64 / bin_width;
     let has_amp_filter = min_ampl.iter().any(|&threshold| threshold > 0.0);
 
-    let frame_starts = &start_index;
-    let periods_ref = &periods;
+    let frame_starts = start_index;
+    let periods_ref = periods;
     let min_ampl_ref = &min_ampl;
     let n_spec = dataset.n_spec;
+    let times_scale_to_ns = dataset.times_scale_to_ns;
 
     // Bounded channel to decouple sequential HDF5 I/O from histogramming
     let is_float_times = match dataset.times.dtype() {
@@ -367,7 +368,13 @@ pub fn calculate_histograms(
                         .times
                         .read_slice_1d(array_slice)
                         .expect("Failed to read times from dataset.");
-                    raw_times.mapv(|t| (t * 1000.0).round() as u32)
+                    raw_times.mapv(|t| (t * times_scale_to_ns).round() as u32)
+                } else if (times_scale_to_ns - 1.0).abs() > f64::EPSILON {
+                    let raw_times: Array1<u32> = dataset
+                        .times
+                        .read_slice_1d(array_slice)
+                        .expect("Failed to read times from dataset.");
+                    raw_times.mapv(|t| (t as f64 * times_scale_to_ns).round() as u32)
                 } else {
                     dataset
                         .times
@@ -930,7 +937,7 @@ mod tests {
         let frame_start_times = Array1::<u64>::from_vec(vec![100, 200, 300, 400, 500]);
         let weights = Weights::ones(5);
 
-        let (start, end) = get_experiment_times(weights, frame_start_times);
+        let (start, end) = get_experiment_times(&weights, &frame_start_times);
 
         assert_eq!(start, 100);
         assert_eq!(end, 500);
@@ -943,7 +950,7 @@ mod tests {
         let frame_start_times = Array1::<u64>::from_vec(vec![100, 200, 300, 400, 500]);
         let weights = Weights::zeros(5);
 
-        let (start, end) = get_experiment_times(weights, frame_start_times);
+        let (start, end) = get_experiment_times(&weights, &frame_start_times);
 
         assert_eq!(start, 0);
         assert_eq!(end, 0);
@@ -957,7 +964,7 @@ mod tests {
         // keep frames 1, 2, 3 only -> raw bits: 0b01110
         let weights = Weights::from_raw(vec![0b01110]);
 
-        let (start, end) = get_experiment_times(weights, frame_start_times);
+        let (start, end) = get_experiment_times(&weights, &frame_start_times);
 
         assert_eq!(start, 200);
         assert_eq!(end, 400);

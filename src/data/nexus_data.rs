@@ -1,9 +1,12 @@
 use std::cmp::min;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Error, Result};
-use hdf5::types::{FixedAscii, FixedUnicode, TypeDescriptor, VarLenAscii, VarLenUnicode};
+use hdf5::types::{
+    FixedAscii, FixedUnicode, FloatSize, TypeDescriptor, VarLenAscii, VarLenUnicode,
+};
 use hdf5::{Attribute, Dataset, File, Group, H5Type};
 use ndarray::{s, Array1};
 use numpy::{PyArray1, ToPyArray};
@@ -16,6 +19,22 @@ use crate::consts::{DEFAULT_HIST_MAX_TIME, DEFAULT_HIST_MIN_TIME, DEFAULT_HIST_N
 use crate::data::SampleLog;
 use crate::stats::Histogram;
 
+/// Number of hash slots in the HDF5 raw data chunk cache (prime recommended by HDF5 docs).
+const HDF5_CACHE_NSLOTS: usize = 12_421;
+/// Size of the HDF5 raw data chunk cache in bytes (64 MiB).
+const HDF5_CACHE_NBYTES: usize = 64 * 1024 * 1024;
+/// Preemption policy favouring chunk reuse during multi-dataset streaming.
+const HDF5_CACHE_W0: f64 = 0.75;
+/// Fallback batch size when a requested chunk size of 0 is supplied on an unchunked dataset.
+const DEFAULT_CHUNK_SIZE: usize = 1_048_576;
+
+/// Lazily populated cache for per-frame index and timestamp metadata.
+#[derive(Default)]
+pub struct FrameCache {
+    event_index: OnceLock<Arc<Array1<usize>>>,
+    frame_times: OnceLock<Arc<Array1<u64>>>,
+}
+
 /// Class for storing a Nexus event file.
 #[pyclass(from_py_object)]
 #[derive(Clone)]
@@ -27,7 +46,7 @@ pub struct NexusData {
     pub ampl: Option<Dataset>,
     pub frames: Dataset,
     pub frame_times: Dataset,
-    pub periods: Array1<u32>,
+    pub periods: Arc<Array1<u32>>,
     pub sample_logs: Option<Group>,
     pub run_logs: Option<Group>,
     #[pyo3(get)]
@@ -35,7 +54,9 @@ pub struct NexusData {
     pub n_events: usize, // the total number of events
     pub n_frames: usize,
     pub n_spec: usize,     // the number of detectors
-    pub chunk_size: usize, // the size of the data chunks
+    pub chunk_size: usize, // effective chunk-aligned batch size
+    pub times_scale_to_ns: f64,
+    pub frame_cache: Arc<FrameCache>,
     #[pyo3(get)]
     pub default_min_time: u32,
     #[pyo3(get)]
@@ -59,7 +80,7 @@ impl NexusData {
     ///     The start time of each frame in nanoseconds.
     fn get_frame_times<'py>(slf: &Bound<'py, NexusData>) -> Result<Bound<'py, PyArray1<u64>>> {
         let py = slf.py();
-        let frame_times = slf.borrow().read_frame_times()?;
+        let frame_times = slf.borrow().cached_frame_times()?;
         Ok(frame_times.to_pyarray(py))
     }
 
@@ -150,6 +171,50 @@ impl NexusData {
 }
 
 impl NexusData {
+    /// Lazily read and cache the frame event start indices (`event_index`).
+    ///
+    /// Returns
+    /// -------
+    /// Result<Arc<Array1<usize>>>
+    ///     A shared reference-counted array of starting event indices for each frame.
+    pub fn cached_event_index(&self) -> Result<Arc<Array1<usize>>> {
+        if let Some(cached) = self.frame_cache.event_index.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let arr: Array1<usize> = self.frames.read_1d()?;
+        let arc = Arc::new(arr);
+        let _ = self.frame_cache.event_index.set(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Lazily read and cache the frame start times in integer nanoseconds (`u64`).
+    /// If the underlying dataset is floating point (seconds), converts to nanoseconds.
+    ///
+    /// Returns
+    /// -------
+    /// Result<Arc<Array1<u64>>>
+    ///     A shared reference-counted array of frame start times in nanoseconds.
+    pub fn cached_frame_times(&self) -> Result<Arc<Array1<u64>>> {
+        if let Some(cached) = self.frame_cache.frame_times.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let desc = self.frame_times.dtype()?.to_descriptor()?;
+        let arr = match desc {
+            TypeDescriptor::Float(FloatSize::U4) => {
+                let times_f32: Array1<f32> = self.frame_times.read_1d()?;
+                times_f32.mapv(|t| (t as f64 * 1e9).round() as u64)
+            }
+            TypeDescriptor::Float(_) => {
+                let times_f64: Array1<f64> = self.frame_times.read_1d()?;
+                times_f64.mapv(|t| (t * 1e9).round() as u64)
+            }
+            _ => self.frame_times.read_1d::<u64>()?,
+        };
+        let arc = Arc::new(arr);
+        let _ = self.frame_cache.frame_times.set(Arc::clone(&arc));
+        Ok(arc)
+    }
+
     /// Read the frame start times as integer nanoseconds (u64).
     /// If the dataset is floating point (seconds), convert to nanoseconds.
     ///
@@ -158,17 +223,7 @@ impl NexusData {
     /// Result<Array1<u64>>
     ///     The start time of each frame in nanoseconds.
     pub fn read_frame_times(&self) -> Result<Array1<u64>> {
-        let desc = self.frame_times.dtype()?.to_descriptor()?;
-        match desc {
-            TypeDescriptor::Float(_) => {
-                let times_f64: Array1<f64> = self.frame_times.read_1d()?;
-                Ok(times_f64.mapv(|t| (t * 1e9).round() as u64))
-            }
-            _ => {
-                let times_u64: Array1<u64> = self.frame_times.read_1d()?;
-                Ok(times_u64)
-            }
-        }
+        Ok((*self.cached_frame_times()?).clone())
     }
 
     pub fn new(filename: String, n_spec: usize, chunk_size: usize) -> Result<Self> {
@@ -372,6 +427,16 @@ impl NexusData {
 }
 
 /// Read a single string element (scalar or 1-element array) from an HDF5 attribute.
+///
+/// Parameters
+/// ----------
+/// attr: &Attribute
+///     The HDF5 attribute to read from.
+///
+/// Returns
+/// -------
+/// Option<String>
+///     The extracted string if the attribute contains a single element of type `T`.
 fn read_single_string<T>(attr: &Attribute) -> Option<String>
 where
     T: H5Type + AsRef<str>,
@@ -386,17 +451,17 @@ where
         .map(|s| s.as_ref().to_owned())
 }
 
-/// Read the `units` attribute of a dataset, if present.
+/// Read the `units` (or `unit`) attribute of a dataset, if present.
 ///
 /// Parameters
 /// ----------
 /// dataset: &Dataset
-///     The dataset for the histogram bins.
+///     The HDF5 dataset to inspect for unit metadata.
 ///
 /// Returns
 /// -------
 /// Option<String>
-///     An optional string of the units used for the bins.
+///     An optional string containing the dataset's unit attribute.
 fn read_units(dataset: &Dataset) -> Option<String> {
     let attr = dataset
         .attr("units")
@@ -423,6 +488,16 @@ fn read_units(dataset: &Dataset) -> Option<String> {
 
 /// Extract default histogram binning `(min_time_ns, max_time_ns, n_bins)` from
 /// `detector_1/time_of_flight`, falling back to global defaults if absent or invalid.
+///
+/// Parameters
+/// ----------
+/// data: &Group
+///     The `raw_data_1` HDF5 group to inspect for `detector_1/time_of_flight`.
+///
+/// Returns
+/// -------
+/// (u32, u32, usize)
+///     A tuple of `(min_time, max_time, n_bins)` with time bounds in nanoseconds.
 pub(crate) fn read_default_tof_binning(data: &Group) -> (u32, u32, usize) {
     data.group("detector_1")
         .ok()
@@ -464,7 +539,66 @@ pub(crate) fn read_default_tof_binning(data: &Group) -> (u32, u32, usize) {
         ))
 }
 
-/// Load the data in a Nexus event data file into a NexusDataobject.
+/// Snap a requested batch `chunk_size` to an exact multiple of the HDF5 dataset's native 1D chunk length.
+///
+/// Parameters
+/// ----------
+/// requested_chunk_size: usize
+///     The target number of events per batch chunk requested by the caller.
+/// native_chunk_len: Option<usize>
+///     The native 1D HDF5 chunk length of the dataset, or `None` if contiguous.
+///
+/// Returns
+/// -------
+/// usize
+///     The effective chunk-aligned batch size.
+pub(crate) fn align_chunk_size(
+    requested_chunk_size: usize,
+    native_chunk_len: Option<usize>,
+) -> usize {
+    let requested = if requested_chunk_size == 0 {
+        DEFAULT_CHUNK_SIZE
+    } else {
+        requested_chunk_size
+    };
+    match native_chunk_len {
+        Some(chunk_len) if chunk_len > 0 => chunk_len.max((requested / chunk_len) * chunk_len),
+        _ => requested,
+    }
+}
+
+/// Determine the multiplicative scale factor to convert `event_time_offset` values into nanoseconds (`ns`).
+///
+/// Parameters
+/// ----------
+/// dataset: &Dataset
+///     The `event_time_offset` HDF5 dataset to inspect for dtype and unit attributes.
+///
+/// Returns
+/// -------
+/// f64
+///     The scale factor multiplying raw dataset values into nanoseconds.
+pub(crate) fn read_event_time_scale(dataset: &Dataset) -> f64 {
+    let is_float = dataset
+        .dtype()
+        .ok()
+        .and_then(|dt| dt.to_descriptor().ok())
+        .is_some_and(|desc| matches!(desc, TypeDescriptor::Float(_)));
+    let default_scale = if is_float { 1000.0 } else { 1.0 };
+
+    match read_units(dataset) {
+        Some(unit) => match unit.trim().to_lowercase().as_str() {
+            "ns" | "nanoseconds" | "nanosecond" => 1.0,
+            "us" | "µs" | "μs" | "usec" | "microseconds" | "microsecond" | "" => 1000.0,
+            "ms" | "milliseconds" | "millisecond" => 1_000_000.0,
+            "s" | "sec" | "seconds" | "second" => 1_000_000_000.0,
+            _ => default_scale,
+        },
+        None => default_scale,
+    }
+}
+
+/// Load the data in a Nexus event data file into a `NexusData` object.
 ///
 /// Parameters
 /// ----------
@@ -473,15 +607,16 @@ pub(crate) fn read_default_tof_binning(data: &Group) -> (u32, u32, usize) {
 /// n_spec: usize
 ///     The number of detectors used.
 /// chunk_size: usize
-///     The size of the HDF5 chunks in the data (usually 1048576)
+///     The target batch chunk size (snapped to native HDF5 chunks when chunked).
 ///
 /// Returns
 /// -------
-/// Data
-///     A data object containing the relevant datasets.
-///
+/// Result<NexusData>
+///     A `NexusData` object containing the relevant datasets and cached metadata.
 fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusData> {
-    let file = File::open(filename)?;
+    let file = File::with_options()
+        .with_fapl(|fapl| fapl.chunk_cache(HDF5_CACHE_NSLOTS, HDF5_CACHE_NBYTES, HDF5_CACHE_W0))
+        .open(filename)?;
     let data = file.group("raw_data_1")?;
     let events = data.group("detector_1_events")?;
 
@@ -491,10 +626,10 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
 
     let frames = events.dataset("event_index")?;
     let frame_times = events.dataset("event_time_zero")?;
-    let periods = match events.dataset("period_number") {
+    let periods = Arc::new(match events.dataset("period_number") {
         Ok(dataset) => dataset.read_1d()?,
         Err(_) => Array1::<u32>::zeros(frames.size()),
-    };
+    });
 
     let sample_logs = data.group("selog").ok();
     let run_logs = data.group("runlog").ok();
@@ -512,6 +647,13 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
     }
 
     let (default_min_time, default_max_time, default_n_bins) = read_default_tof_binning(&data);
+
+    let native_chunk_len = specs
+        .chunk()
+        .and_then(|dims| dims.first().copied())
+        .or_else(|| times.chunk().and_then(|dims| dims.first().copied()));
+    let effective_chunk_size = align_chunk_size(chunk_size, native_chunk_len);
+    let times_scale_to_ns = read_event_time_scale(&times);
 
     let n_events = specs.size();
     let n_frames = frames.size();
@@ -531,7 +673,9 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         n_events,
         n_frames,
         n_spec,
-        chunk_size,
+        chunk_size: effective_chunk_size,
+        times_scale_to_ns,
+        frame_cache: Arc::new(FrameCache::default()),
         default_min_time,
         default_max_time,
         default_n_bins,
@@ -853,7 +997,7 @@ mod tests {
 
         let loaded = load_data(temp.path(), 64, 1024).unwrap();
         assert_eq!(loaded.periods.len(), 5);
-        assert_eq!(loaded.periods, Array1::<u32>::zeros(5));
+        assert_eq!(*loaded.periods, Array1::<u32>::zeros(5));
     }
 
     /// Test loading file without pulse_height defaults to None.
@@ -1179,5 +1323,159 @@ mod tests {
             frame_times,
             Array1::from_vec(vec![500_000_000u64, 1_250_000_000, 2_000_000_000])
         );
+    }
+
+    /// Test dynamic HDF5 chunk size snapping across chunked and contiguous configurations.
+    #[test]
+    fn test_align_chunk_size() {
+        // 32k neutron chunks (NIMROD, Merlin, ZOOM, SANS2D): 1,048,576 -> 32 * 32,000 = 1,024,000
+        assert_eq!(align_chunk_size(1_048_576, Some(32_000)), 1_024_000);
+        // 1M muon chunks (SIM, MUSR): 1,048,576 -> 1 * 1,048,576
+        assert_eq!(align_chunk_size(1_048_576, Some(1_048_576)), 1_048_576);
+        // Requested smaller than native chunk snaps up to native chunk
+        assert_eq!(align_chunk_size(16_000, Some(32_000)), 32_000);
+        // Unchunked / contiguous dataset preserves explicit requested size
+        assert_eq!(align_chunk_size(5, None), 5);
+        // Zero requested falls back safely to DEFAULT_CHUNK_SIZE
+        assert_eq!(align_chunk_size(0, None), DEFAULT_CHUNK_SIZE);
+    }
+
+    /// Test load_data configures the 64 MiB HDF5 chunk cache and snaps chunk_size to native chunks.
+    #[test]
+    fn test_load_data_chunk_alignment_and_cache() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        {
+            let file = File::create(temp.path()).unwrap();
+            let raw = file.create_group("raw_data_1").unwrap();
+            let events = raw.create_group("detector_1_events").unwrap();
+
+            events
+                .new_dataset_builder()
+                .chunk(32_000)
+                .with_data(&Array1::<u32>::zeros(64_000))
+                .create("event_id")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .chunk(32_000)
+                .with_data(&Array1::<f32>::zeros(64_000))
+                .create("event_time_offset")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<u64>::zeros(2))
+                .create("event_index")
+                .unwrap();
+            events
+                .new_dataset_builder()
+                .with_data(&Array1::<f64>::zeros(2))
+                .create("event_time_zero")
+                .unwrap();
+        }
+
+        let loaded = load_data(temp.path(), 64, 1_048_576).unwrap();
+        assert_eq!(loaded.chunk_size, 1_024_000);
+
+        let cache = loaded.file.access_plist().unwrap().chunk_cache();
+        assert_eq!(cache.nslots, HDF5_CACHE_NSLOTS);
+        assert_eq!(cache.nbytes, HDF5_CACHE_NBYTES);
+        assert!((cache.w0 - HDF5_CACHE_W0).abs() < f64::EPSILON);
+    }
+
+    /// Test lazy frame metadata cache shares Arc allocations across cloned NexusData instances.
+    #[test]
+    fn test_cached_frame_metadata_shared_across_clones() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+        let raw = file.create_group("raw_data_1").unwrap();
+        let events = raw.create_group("detector_1_events").unwrap();
+
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(4))
+            .create("event_id")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(4))
+            .create("event_time_offset")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<u64>::from_vec(vec![0, 2]))
+            .create("event_index")
+            .unwrap();
+        events
+            .new_dataset_builder()
+            .with_data(&Array1::<f32>::from_vec(vec![0.25f32, 1.5]))
+            .create("event_time_zero")
+            .unwrap();
+        drop(file);
+
+        let loaded = load_data(temp.path(), 64, 1024).unwrap();
+        let cloned = loaded.clone();
+
+        let idx_a = loaded.cached_event_index().unwrap();
+        let idx_b = cloned.cached_event_index().unwrap();
+        assert!(Arc::ptr_eq(&idx_a, &idx_b));
+        assert_eq!(*idx_a, Array1::from_vec(vec![0usize, 2]));
+
+        let times_a = loaded.cached_frame_times().unwrap();
+        let times_b = cloned.cached_frame_times().unwrap();
+        assert!(Arc::ptr_eq(&times_a, &times_b));
+        assert_eq!(
+            *times_a,
+            Array1::from_vec(vec![250_000_000u64, 1_500_000_000])
+        );
+    }
+
+    /// Test unit scale factor detection on event_time_offset datasets.
+    #[test]
+    fn test_event_time_offset_unit_scaling() {
+        let _guard = crate::test_utils::lock_hdf5_test();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::create(temp.path()).unwrap();
+
+        let f32_no_unit = file
+            .new_dataset_builder()
+            .with_data(&Array1::<f32>::zeros(2))
+            .create("f32_no_unit")
+            .unwrap();
+        assert_eq!(read_event_time_scale(&f32_no_unit), 1000.0);
+
+        let f32_ns = file
+            .new_dataset_builder()
+            .with_data(&Array1::<f32>::zeros(2))
+            .create("f32_ns")
+            .unwrap();
+        let ns_unit = arr0(VarLenUnicode::from_str("ns").unwrap());
+        f32_ns
+            .new_attr_builder()
+            .with_data(&ns_unit)
+            .create("units")
+            .unwrap();
+        assert_eq!(read_event_time_scale(&f32_ns), 1.0);
+
+        let u32_no_unit = file
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(2))
+            .create("u32_no_unit")
+            .unwrap();
+        assert_eq!(read_event_time_scale(&u32_no_unit), 1.0);
+
+        let u32_us = file
+            .new_dataset_builder()
+            .with_data(&Array1::<u32>::zeros(2))
+            .create("u32_us")
+            .unwrap();
+        let us_unit = arr0(VarLenUnicode::from_str("microsecond").unwrap());
+        u32_us
+            .new_attr_builder()
+            .with_data(&us_unit)
+            .create("units")
+            .unwrap();
+        assert_eq!(read_event_time_scale(&u32_us), 1000.0);
     }
 }

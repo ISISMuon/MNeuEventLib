@@ -133,7 +133,19 @@ impl MockData {
         Ok(())
     }
 
-    /// Turn the mock data object into a real NexusData object.
+    /// Turn the mock data object into a real `NexusData` object.
+    ///
+    /// Parameters
+    /// ----------
+    /// n_spec: usize
+    ///     The number of detectors to configure.
+    /// chunk_size: usize
+    ///     The target batch chunk size.
+    ///
+    /// Returns
+    /// -------
+    /// Result<NexusData>
+    ///     A `NexusData` instance backed by the in-memory mock file.
     pub fn create(&self, n_spec: usize, chunk_size: usize) -> Result<NexusData> {
         for field in FLOAT_EVENT_FIELDS {
             if self.event_data.dataset(field).is_err() {
@@ -165,27 +177,37 @@ impl MockData {
         }
         let (default_min_time, default_max_time, default_n_bins) =
             read_default_tof_binning(&raw_data);
+        let times = self.event_data.dataset("event_time_offset")?;
+        let native_chunk_len = specs
+            .chunk()
+            .and_then(|dims| dims.first().copied())
+            .or_else(|| times.chunk().and_then(|dims| dims.first().copied()));
+        let effective_chunk_size = crate::data::align_chunk_size(chunk_size, native_chunk_len);
+        let times_scale_to_ns = crate::data::read_event_time_scale(&times);
 
         Ok(NexusData {
             filename: "temp".to_string(),
             file: self.nxs_file.clone(),
             specs,
-            times: self.event_data.dataset("event_time_offset")?,
+            times,
             ampl: self.event_data.dataset("pulse_height").ok(),
             frames: self.event_data.dataset("event_index")?,
             frame_times: self.event_data.dataset("event_time_zero")?,
-            periods: self
-                .event_data
-                .dataset("period_number")
-                .and_then(|ds| ds.read_1d())
-                .unwrap_or_else(|_| Array1::zeros(1)),
+            periods: std::sync::Arc::new(
+                self.event_data
+                    .dataset("period_number")
+                    .and_then(|dataset| dataset.read_1d())
+                    .unwrap_or_else(|_| Array1::zeros(1)),
+            ),
             sample_logs,
             run_logs,
             sample_log_names,
             n_events,
             n_frames,
             n_spec,
-            chunk_size,
+            chunk_size: effective_chunk_size,
+            times_scale_to_ns,
+            frame_cache: std::sync::Arc::new(crate::data::FrameCache::default()),
             default_min_time,
             default_max_time,
             default_n_bins,
