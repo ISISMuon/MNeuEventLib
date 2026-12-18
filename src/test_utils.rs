@@ -178,19 +178,23 @@ impl MockData {
         let (default_min_time, default_max_time, default_n_bins) =
             read_default_tof_binning(&raw_data);
         let times = self.event_data.dataset("event_time_offset")?;
+        let ampl = self.event_data.dataset("pulse_height").ok();
         let native_chunk_len = specs
             .chunk()
             .and_then(|dims| dims.first().copied())
             .or_else(|| times.chunk().and_then(|dims| dims.first().copied()));
         let effective_chunk_size = crate::data::align_chunk_size(chunk_size, native_chunk_len);
         let times_scale_to_ns = crate::data::read_event_time_scale(&times);
+        let specs_raw_plan = crate::data::RawChunkPlan::inspect(&specs);
+        let times_raw_plan = crate::data::RawChunkPlan::inspect(&times);
+        let ampl_raw_plan = ampl.as_ref().and_then(crate::data::RawChunkPlan::inspect);
 
         Ok(NexusData {
             filename: "temp".to_string(),
             file: self.nxs_file.clone(),
             specs,
             times,
-            ampl: self.event_data.dataset("pulse_height").ok(),
+            ampl,
             frames: self.event_data.dataset("event_index")?,
             frame_times: self.event_data.dataset("event_time_zero")?,
             periods: std::sync::Arc::new(
@@ -207,6 +211,9 @@ impl MockData {
             n_spec,
             chunk_size: effective_chunk_size,
             times_scale_to_ns,
+            specs_raw_plan,
+            times_raw_plan,
+            ampl_raw_plan,
             frame_cache: std::sync::Arc::new(crate::data::FrameCache::default()),
             default_min_time,
             default_max_time,

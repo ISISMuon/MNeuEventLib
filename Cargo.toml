@@ -23,6 +23,7 @@ tabled = "0.21.0"
 seq-macro = "0.3"
 jiff = "1"
 pythonize = "0.30.0"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

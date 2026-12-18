@@ -16,6 +16,7 @@ mod data;
 use data::NexusData;
 mod filters;
 mod interface;
+mod pipeline;
 mod stats;
 use interface::Data;
 mod batch;

@@ -16,7 +16,7 @@ use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterato
 use seq_macro::seq;
 
 use crate::consts::{DEFAULT_HIST_MAX_TIME, DEFAULT_HIST_MIN_TIME, DEFAULT_HIST_N_BINS};
-use crate::data::SampleLog;
+use crate::data::{RawChunkPlan, SampleLog};
 use crate::stats::Histogram;
 
 /// Number of hash slots in the HDF5 raw data chunk cache (prime recommended by HDF5 docs).
@@ -56,6 +56,9 @@ pub struct NexusData {
     pub n_spec: usize,     // the number of detectors
     pub chunk_size: usize, // effective chunk-aligned batch size
     pub times_scale_to_ns: f64,
+    pub specs_raw_plan: Option<RawChunkPlan>,
+    pub times_raw_plan: Option<RawChunkPlan>,
+    pub ampl_raw_plan: Option<RawChunkPlan>,
     pub frame_cache: Arc<FrameCache>,
     #[pyo3(get)]
     pub default_min_time: u32,
@@ -654,6 +657,9 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         .or_else(|| times.chunk().and_then(|dims| dims.first().copied()));
     let effective_chunk_size = align_chunk_size(chunk_size, native_chunk_len);
     let times_scale_to_ns = read_event_time_scale(&times);
+    let specs_raw_plan = RawChunkPlan::inspect(&specs);
+    let times_raw_plan = RawChunkPlan::inspect(&times);
+    let ampl_raw_plan = ampl.as_ref().and_then(RawChunkPlan::inspect);
 
     let n_events = specs.size();
     let n_frames = frames.size();
@@ -675,6 +681,9 @@ fn load_data(filename: &Path, n_spec: usize, chunk_size: usize) -> Result<NexusD
         n_spec,
         chunk_size: effective_chunk_size,
         times_scale_to_ns,
+        specs_raw_plan,
+        times_raw_plan,
+        ampl_raw_plan,
         frame_cache: Arc::new(FrameCache::default()),
         default_min_time,
         default_max_time,
